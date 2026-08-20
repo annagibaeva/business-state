@@ -1,7 +1,16 @@
 from pathlib import Path
 
-from business_state.messages import load_fixture, load_labels
-from business_state.schema import EventType, Provenance
+import pytest
+from pydantic import ValidationError
+
+from business_state.messages import LabelledEvent, Labels, load_fixture, load_labels
+from business_state.schema import (
+    EventType,
+    PriceQuotedPayload,
+    Provenance,
+    StockObservedPayload,
+    Variant,
+)
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
@@ -39,3 +48,56 @@ def test_adversarial_messages_have_no_true_events():
     for message in fixture.messages:
         if message.adversarial:
             assert index.get(message.message_id, []) == []
+
+
+def test_by_message_dedups_repeated_source_message_id():
+    event = LabelledEvent(
+        event_id="evt_test_01",
+        type=EventType.STOCK_OBSERVED,
+        payload=StockObservedPayload(
+            sku_ref="black cotton kurti", variant=Variant(colour="black", size="M"), quantity=5
+        ),
+        sku_id=None,
+        source_message_ids=["msg_01", "msg_01"],
+    )
+    labels = Labels(seed=0, events=[event])
+    index = labels.by_message()
+    assert index["msg_01"] == [event]
+
+
+def test_by_message_keeps_distinct_events_sharing_one_source_message():
+    event_a = LabelledEvent(
+        event_id="evt_test_a",
+        type=EventType.STOCK_OBSERVED,
+        payload=StockObservedPayload(
+            sku_ref="black cotton kurti", variant=Variant(colour="black", size="M"), quantity=5
+        ),
+        sku_id=None,
+        source_message_ids=["msg_01"],
+    )
+    event_b = LabelledEvent(
+        event_id="evt_test_b",
+        type=EventType.PRICE_QUOTED,
+        payload=PriceQuotedPayload(sku_ref="black cotton kurti", unit_price=1850),
+        sku_id=None,
+        source_message_ids=["msg_01"],
+    )
+    labels = Labels(seed=0, events=[event_a, event_b])
+    index = labels.by_message()
+    assert index["msg_01"] == [event_a, event_b]
+
+
+def test_labelled_event_rejects_mismatched_type_and_payload_kind():
+    with pytest.raises(ValidationError):
+        LabelledEvent(
+            event_id="evt_bad",
+            type=EventType.PAYMENT_RECEIVED,
+            payload=PriceQuotedPayload(sku_ref="black cotton kurti", unit_price=1850),
+            sku_id=None,
+            source_message_ids=["msg_01"],
+        )
+
+
+def test_slice_labels_still_load_with_validator_in_place():
+    labels = load_labels(FIXTURES / "slice_12_labels.json")
+    assert len(labels.events) == 5

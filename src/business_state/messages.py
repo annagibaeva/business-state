@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from business_state.schema import EventType, Payload, Provenance
 
@@ -50,6 +50,14 @@ class LabelledEvent(_Strict):
     sku_id: str | None
     source_message_ids: list[str]
 
+    @model_validator(mode="after")
+    def _payload_matches_type(self) -> LabelledEvent:
+        if self.payload.kind != self.type.value:
+            raise ValueError(
+                f"payload kind {self.payload.kind!r} does not match event type {self.type.value!r}"
+            )
+        return self
+
 
 class Labels(_Strict):
     seed: int
@@ -57,8 +65,13 @@ class Labels(_Strict):
 
     def by_message(self) -> dict[str, list[LabelledEvent]]:
         index: dict[str, list[LabelledEvent]] = defaultdict(list)
+        seen: set[tuple[str, str]] = set()
         for event in self.events:
             for message_id in event.source_message_ids:
+                key = (message_id, event.event_id)
+                if key in seen:
+                    continue
+                seen.add(key)
                 index[message_id].append(event)
         return dict(index)
 
