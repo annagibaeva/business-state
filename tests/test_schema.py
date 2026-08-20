@@ -106,3 +106,49 @@ def test_event_type_sets_are_coherent():
     assert EventType.PRICE_QUOTED in EXTRACTABLE
     assert EventType.RESERVATION_CREATED not in EXTRACTABLE
     assert EXTRACTABLE <= STATE_MUTATING
+
+
+def _confirmed_seller_event() -> Event:
+    return make_event(
+        event_id="evt_0001",
+        type=EventType.ORDER_PLACED,
+        source_message_id="msg_0001",
+        provenance=Provenance.SELLER,
+        confidence=0.95,
+        observed_at=ist(2026, 8, 14, 19, 42),
+        payload=_order_payload(),
+    )
+
+
+def test_model_construct_bypass_is_blocked():
+    with pytest.raises(TypeError, match="make_event"):
+        Event.model_construct(
+            event_id="evt_0001",
+            type=EventType.ORDER_PLACED,
+            source_message_id="msg_0001",
+            provenance=Provenance.CUSTOMER,
+            status=Status.CONFIRMED,
+            extractor_version="v0.1",
+            confidence=0.9,
+            observed_at=ist(2026, 8, 14, 19, 42),
+            idempotency_key="deadbeefdeadbeef",
+            payload=_order_payload(),
+        )
+
+
+def test_model_copy_with_update_bypass_is_blocked():
+    event = _confirmed_seller_event()
+    with pytest.raises(TypeError, match="make_event"):
+        event.model_copy(update={"provenance": Provenance.CUSTOMER})
+
+
+def test_attribute_assignment_bypass_is_blocked():
+    event = _confirmed_seller_event()
+    with pytest.raises(ValidationError, match="frozen"):
+        event.provenance = Provenance.CUSTOMER
+
+
+def test_model_copy_without_update_still_works():
+    event = _confirmed_seller_event()
+    copy = event.model_copy()
+    assert copy == event

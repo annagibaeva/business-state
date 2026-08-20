@@ -2,9 +2,20 @@
 
 Two properties matter more than the field list:
 
-1. `status` is derived from `provenance`, and a validator makes a confirmed
-   customer-authored event impossible to construct. The trust boundary is a
-   type constraint, not a convention.
+1. `status` is derived from `provenance`. A confirmed customer-authored event
+   cannot come into existence through any route this class exposes: normal
+   construction (`Event(...)`) and `Event.model_validate(...)` both run the
+   `_trust_boundary` validator, which rejects `provenance=CUSTOMER` combined
+   with `status=CONFIRMED`; `model_config = ConfigDict(frozen=True)` blocks
+   attribute assignment on an already-built event (Pydantic raises
+   `ValidationError`, not `AttributeError`, for a frozen-instance write);
+   `model_construct` is overridden to raise `TypeError`, because the
+   unpatched classmethod skips all validators by design; and `model_copy` is
+   overridden to raise `TypeError` when called with `update=...`, because the
+   unpatched method mutates `__dict__` directly and does not revalidate.
+   `model_copy()` with no update is unaffected — it still returns an equal,
+   unmodified copy. This is a trust boundary expressed as a type constraint,
+   not a convention.
 2. Payloads are a discriminated union keyed on `kind`, and `kind` must match
    the event's `type`. A malformed extraction fails at the boundary.
 """
@@ -13,7 +24,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal, Mapping, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -185,6 +196,8 @@ Payload = Annotated[
 
 
 class Event(_Strict):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
     event_id: str
     type: EventType
     source_message_id: str
@@ -214,6 +227,30 @@ class Event(_Strict):
                 "confirmation requires seller or system provenance"
             )
         return self
+
+    @classmethod
+    def model_construct(cls, *args, **kwargs):  # type: ignore[override]
+        """Blocked: `model_construct` skips every validator, including the
+        trust boundary, by design. There is no legitimate reason to call it
+        on `Event`."""
+        raise TypeError(
+            "Event.model_construct bypasses the provenance trust boundary. "
+            "Use make_event(), or Event(...) if you need validation on raw input."
+        )
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Event:
+        """Blocked when `update` is given: the base implementation mutates
+        `__dict__` directly and never revalidates, so it can silently turn a
+        confirmed seller/system event into a confirmed customer event. A copy
+        that changes fields is a new event and must be built with
+        `make_event()` instead. A plain `model_copy()` (no update) is safe
+        and passes through unchanged."""
+        if update:
+            raise TypeError(
+                "Event.model_copy(update=...) bypasses the provenance trust boundary "
+                "(it does not revalidate). Use make_event() to build a changed event."
+            )
+        return super().model_copy(update=update, deep=deep)
 
 
 def status_for(provenance: Provenance) -> Status:
