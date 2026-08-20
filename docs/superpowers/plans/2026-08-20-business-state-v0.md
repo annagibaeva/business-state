@@ -6,7 +6,7 @@
 
 **Architecture:** An append-only event log is the source of truth; state is a materialised projection rebuilt by a pure `reduce` over the log. Provenance is enforced in the Pydantic schema itself — a customer-authored event is structurally incapable of being `confirmed`, so adversarial customer text produces inert proposals. Reads are dictionary lookups with no model in the loop; extraction is a separate offline pass.
 
-**Tech Stack:** Python 3.12, `uv`, Pydantic v2, FastAPI, Jinja2 + htmx, pytest, Anthropic API (`claude-haiku-4-5-20251001`).
+**Tech Stack:** Python 3.12, `uv`, Pydantic v2, FastAPI, Jinja2 + htmx, pytest, Anthropic API (`claude-haiku-4-5`).
 
 **Spec:** `docs/superpowers/specs/2026-08-20-business-state-v0-design.md`
 
@@ -24,6 +24,10 @@
 - State health threshold is `0.5`, defined once as `HEALTH_THRESHOLD` in `health.py`.
 - Reservation TTL is 600 seconds, defined once as `RESERVATION_TTL_SECONDS` in `reservations.py`.
 - Test command is always `uv run pytest`. Never bare `pytest`.
+- **Model ids are exact strings with no date suffix**: `claude-haiku-4-5`, `claude-opus-5`. Never append a date (`claude-haiku-4-5-20251001` is wrong).
+- **Never send `temperature`, `top_p` or `top_k`.** Sampling parameters were removed on Claude Opus 5 and return a 400. The extraction output is constrained by a JSON schema instead, which is stronger than `temperature=0` ever was.
+- **Haiku 4.5 is the extraction default by design, not by cost-cutting.** PRD section 3 specifies "small model; large on ambiguity", and the V2 gate is an explicit cost target. The cheap default *is* the architecture under test. Escalation to `claude-opus-5` is wired in Task 16.
+- Pricing used for the cost report, per million tokens: **Haiku 4.5 $1.00 in / $5.00 out**, **Opus 5 $5.00 in / $25.00 out**. Verify against current published pricing before quoting a figure externally.
 
 ---
 
@@ -1561,6 +1565,7 @@ from collections.abc import Iterable
 from datetime import datetime
 
 from business_state.catalogue import Catalogue, line_key
+from business_state.clock import IST
 from business_state.schema import Event, EventType, Status, Variant
 from business_state.state import Evidence, OrderRecord, State, StockLine
 
@@ -1613,7 +1618,7 @@ def project(
     events: Iterable[Event], catalogue: Catalogue, as_of: datetime | None = None
 ) -> State:
     ordered = sorted(events, key=lambda e: (e.observed_at, e.event_id))
-    start = as_of or (ordered[0].observed_at if ordered else datetime.min)
+    start = as_of or (ordered[0].observed_at if ordered else datetime.min.replace(tzinfo=IST))
     state = opening_state(catalogue, start)
     order_counter = 0
 
@@ -1924,7 +1929,9 @@ The model does language; the code does resolution and trust. The model never see
 
 **Interfaces:**
 - Consumes: `schema.make_event`, `schema.EventType`, `schema.EXTRACTABLE`, `catalogue.Catalogue`, `messages.Message`.
-- Produces: `Candidate`, `ExtractionResult`, `Extractor` (Protocol), `build_events(message, candidates, catalogue, extractor_version) -> list[Event]`, `FakeExtractor`, `AnthropicExtractor`, `load_prompt(version) -> str`.
+- Produces: `Candidate`, `RawCandidate`, `CandidateList`, `ExtractionResult`, `Extractor` (Protocol), `build_events(message, candidates, catalogue, extractor_version) -> list[Event]`, `FakeExtractor`, `AnthropicExtractor`, `load_prompt(version) -> str`, `SMALL_MODEL`, `LARGE_MODEL`, `PRICES`.
+
+**Two shapes, on purpose.** `RawCandidate` is the wire schema handed to the API — every field explicit and nullable, because a strict JSON schema cannot express a free-form dict. `Candidate` is the internal shape everything else already uses. `RawCandidate.to_candidate()` bridges them, which is why `FakeExtractor` and all the tests below need no network and no schema.
 
 - [ ] **Step 1: Create `prompts/v0.1.md`**
 
@@ -1938,12 +1945,13 @@ authorised. Something else does that.
 
 ## Output
 
-Return JSON only, matching this shape exactly:
+Your response is constrained to a JSON schema with one top-level key,
+`candidates`. Each candidate has `type`, `confidence`, and the flat fields
+listed below — omit any field that does not apply rather than sending null
+guesses.
 
-{"candidates": [{"type": "...", "confidence": 0.0, "fields": {...}}]}
-
-Return `{"candidates": []}` when the message asserts no inventory or order
-fact. Most messages assert none — greetings, thanks, delivery chasing,
+Return an empty `candidates` list when the message asserts no inventory or
+order fact. Most messages assert none — greetings, thanks, delivery chasing,
 opening-hours questions, small talk. Returning an empty list is the correct
 and common answer. Do not invent a fact to be helpful.
 
@@ -2089,7 +2097,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -2123,10 +2131,59 @@ _PAYLOAD_FOR = {
 
 
 class Candidate(BaseModel):
+    """The internal candidate shape. `FakeExtractor` and every test build these."""
+
     model_config = ConfigDict(extra="forbid")
     type: EventType
     confidence: float = Field(ge=0.0, le=1.0)
     fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class RawCandidate(BaseModel):
+    """The wire shape, handed to the API as a JSON schema.
+
+    Every field is explicit and nullable rather than a free-form dict, because
+    a strict JSON schema cannot express "an object with arbitrary keys". This
+    is what makes the extractor's output structurally valid on arrival instead
+    of parsed hopefully out of a text block.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal[
+        "stock_observed", "order_placed", "payment_received",
+        "order_cancelled", "stock_received", "price_quoted",
+    ]
+    confidence: float = Field(ge=0.0, le=1.0)
+    sku_ref: str | None = None
+    colour: str | None = None
+    size: str | None = None
+    quantity: int | None = None
+    unit_price: int | None = None
+    unit_cost: int | None = None
+    amount: int | None = None
+    method: Literal["upi", "cash", "card", "cod"] | None = None
+    order_ref: str | None = None
+    customer_ref: str | None = None
+    reason: str | None = None
+
+    def to_candidate(self) -> Candidate:
+        skip = {"type", "confidence"}
+        return Candidate(
+            type=EventType(self.type),
+            confidence=self.confidence,
+            fields={
+                name: value
+                for name, value in self.model_dump().items()
+                if name not in skip and value is not None
+            },
+        )
+
+
+class CandidateList(BaseModel):
+    """The single top-level object the model is constrained to return."""
+
+    model_config = ConfigDict(extra="forbid")
+    candidates: list[RawCandidate] = Field(default_factory=list)
 
 
 class ExtractionResult(BaseModel):
@@ -2136,6 +2193,12 @@ class ExtractionResult(BaseModel):
     model: str = "fake"
     latency_ms: int = 0
     raw: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    #: True when the response could not be validated into `CandidateList`.
+    #: Counted separately, because "returned nothing" and "returned junk" look
+    #: identical downstream and only one of them is a bug.
+    parse_failed: bool = False
 
 
 class Extractor(Protocol):
@@ -2238,14 +2301,22 @@ Create `src/business_state/extract/anthropic.py`:
 ```python
 """The real extraction backend.
 
-Haiku is the default. `escalate_below` is the shape of the V2 cascade, not the
-cascade itself: when the cheap model reports low confidence we re-run on a
-larger model. In V0 this exists to prove the seam, and it is off by default.
+Haiku is the default because PRD section 3 specifies a small model with
+escalation on ambiguity — the cheap default is the architecture under test,
+not a cost compromise. `escalate_below` re-runs on Opus 5 when the cheap model
+reports low confidence; Task 16 turns it on and measures what it buys.
+
+Output is constrained by a JSON schema via `client.messages.parse`, so a
+response either validates into `CandidateList` or is recorded as a parse
+failure. There is no fishing for braces in a text block.
+
+Note: never pass `temperature`, `top_p` or `top_k` — sampling parameters were
+removed on Claude Opus 5 and return a 400, and the schema constrains the
+output far more tightly than a temperature ever did.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from collections.abc import Sequence
@@ -2255,11 +2326,24 @@ from dotenv import load_dotenv
 from pydantic import ValidationError
 
 from business_state.catalogue import Catalogue
-from business_state.extract.base import Candidate, ExtractionResult, build_events, load_prompt
+from business_state.extract.base import (
+    Candidate,
+    CandidateList,
+    ExtractionResult,
+    build_events,
+    load_prompt,
+)
 from business_state.messages import Message
 
-SMALL_MODEL = "claude-haiku-4-5-20251001"
+SMALL_MODEL = "claude-haiku-4-5"
 LARGE_MODEL = "claude-opus-5"
+
+#: USD per million tokens. Verify against current published pricing before
+#: quoting any figure outside this repo.
+PRICES = {
+    SMALL_MODEL: {"input": 1.00, "output": 5.00},
+    LARGE_MODEL: {"input": 5.00, "output": 25.00},
+}
 
 
 class AnthropicExtractor:
@@ -2290,31 +2374,24 @@ class AnthropicExtractor:
             text=message.text,
         )
 
-    def _call(self, prompt: str, model: str) -> str:
-        response = self._client.messages.create(
+    def _call(self, prompt: str, model: str) -> tuple[list[Candidate], bool, int, int]:
+        """Returns (candidates, parse_failed, input_tokens, output_tokens)."""
+        response = self._client.messages.parse(
             model=model,
-            max_tokens=1024,
-            temperature=0,
+            max_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
+            output_format=CandidateList,
         )
-        return "".join(block.text for block in response.content if block.type == "text")
+        usage = (response.usage.input_tokens, response.usage.output_tokens)
 
-    @staticmethod
-    def _parse(raw: str) -> list[Candidate]:
-        start, end = raw.find("{"), raw.rfind("}")
-        if start == -1 or end == -1:
-            return []
+        parsed = getattr(response, "parsed_output", None)
+        if parsed is None:
+            return [], True, *usage
+
         try:
-            payload = json.loads(raw[start : end + 1])
-        except json.JSONDecodeError:
-            return []
-        candidates = []
-        for item in payload.get("candidates", []):
-            try:
-                candidates.append(Candidate.model_validate(item))
-            except ValidationError:
-                continue
-        return candidates
+            return [raw.to_candidate() for raw in parsed.candidates], False, *usage
+        except (ValidationError, ValueError):
+            return [], True, *usage
 
     def extract(
         self, message: Message, context: Sequence[Message], catalogue: Catalogue
@@ -2322,8 +2399,8 @@ class AnthropicExtractor:
         prompt = self._render(message, context)
         started = time.perf_counter()
         model_used = self.model
-        raw = self._call(prompt, model_used)
-        candidates = self._parse(raw)
+
+        candidates, failed, tokens_in, tokens_out = self._call(prompt, model_used)
 
         if (
             self.escalate_below is not None
@@ -2331,8 +2408,10 @@ class AnthropicExtractor:
             and min(c.confidence for c in candidates) < self.escalate_below
         ):
             model_used = LARGE_MODEL
-            raw = self._call(prompt, model_used)
-            candidates = self._parse(raw)
+            escalated, failed, more_in, more_out = self._call(prompt, model_used)
+            candidates = escalated
+            tokens_in += more_in
+            tokens_out += more_out
 
         events = build_events(message, candidates, catalogue, self.version, self._emitted)
         self._emitted += len(events)
@@ -2341,7 +2420,9 @@ class AnthropicExtractor:
             events=events,
             model=model_used,
             latency_ms=int((time.perf_counter() - started) * 1000),
-            raw=raw,
+            input_tokens=tokens_in,
+            output_tokens=tokens_out,
+            parse_failed=failed,
         )
 ```
 
@@ -2609,6 +2690,7 @@ scorecard and the trust-boundary check.
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from pathlib import Path
 
@@ -3746,7 +3828,8 @@ Replace the `fixtures/` block with:
 
 ```gitignore
 # generated artefacts (regenerate with `uv run bs generate`)
-fixtures/*.json
+fixtures/**/*.json
+out/
 !fixtures/.gitkeep
 !fixtures/slice_12.json
 !fixtures/slice_12_labels.json
@@ -4076,6 +4159,8 @@ Running one API call per message over ~700 messages serially takes too long to i
 - Consumes: `extract.base.Extractor`, `messages.Fixture`, `log.EventLog`.
 - Produces: `RunStats`, `run_corpus(fixture, extractor, catalogue, workers=8, cache=None) -> tuple[EventLog, RunStats]`, `ExtractionCache`.
 
+**`RunStats` carries the cost model.** The PRD's central economic claim is that ~95% of messages must be dropped before anything expensive runs. The run already produces the data to check that — token counts come back on every response — so report both the actual spend and what the same corpus would have cost behind a perfect gate. That turns a claim into a measurement. It also counts **parse failures separately from empty results**: "the model returned nothing" and "the model returned junk" look identical downstream, and only one of them is a bug.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `tests/test_runner.py`:
@@ -4135,6 +4220,28 @@ def test_stats_report_the_non_bearing_share():
     _, stats = run_corpus(_fixture(), _extractor(), CATALOGUE, workers=4)
     assert stats.empty_messages == 19
     assert 0.9 < stats.empty_share < 1.0
+
+
+def test_gated_cost_is_never_more_than_ungated_cost():
+    _, stats = run_corpus(_fixture(), _extractor(), CATALOGUE, workers=4)
+    assert stats.gated_cost_usd <= stats.cost_usd
+
+
+def test_cost_is_computed_from_tokens_and_price():
+    from business_state.extract.anthropic import PRICES, SMALL_MODEL
+    from business_state.extract.runner import RunStats
+
+    stats = RunStats(messages=1, input_tokens=1_000_000, output_tokens=1_000_000)
+    expected = PRICES[SMALL_MODEL]["input"] + PRICES[SMALL_MODEL]["output"]
+    assert abs(stats.cost_usd - expected) < 1e-9
+
+
+def test_render_reports_both_costs_and_parse_failures():
+    _, stats = run_corpus(_fixture(), _extractor(), CATALOGUE, workers=4)
+    text = stats.render()
+    assert "cost, ungated" in text
+    assert "cost behind a gate" in text
+    assert "parse failures" in text
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -4168,6 +4275,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict
 
 from business_state.catalogue import Catalogue
+from business_state.extract.anthropic import LARGE_MODEL, PRICES, SMALL_MODEL
 from business_state.extract.base import Extractor
 from business_state.log import EventLog
 from business_state.messages import Fixture, Message
@@ -4181,17 +4289,51 @@ class RunStats(BaseModel):
     empty_messages: int = 0
     cache_hits: int = 0
     latency_ms_total: int = 0
+    parse_failures: int = 0
+    escalated: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    #: Tokens spent only on messages that actually produced an event. This is
+    #: what extraction would cost behind a perfect gate.
+    gated_input_tokens: int = 0
+    gated_output_tokens: int = 0
+    model: str = SMALL_MODEL
 
     @property
     def empty_share(self) -> float:
         return self.empty_messages / self.messages if self.messages else 0.0
 
+    def _cost(self, tokens_in: int, tokens_out: int) -> float:
+        price = PRICES.get(self.model, PRICES[SMALL_MODEL])
+        return tokens_in / 1e6 * price["input"] + tokens_out / 1e6 * price["output"]
+
+    @property
+    def cost_usd(self) -> float:
+        return self._cost(self.input_tokens, self.output_tokens)
+
+    @property
+    def gated_cost_usd(self) -> float:
+        """What a perfect gate would have cost — the PRD section 3 argument, measured."""
+        return self._cost(self.gated_input_tokens, self.gated_output_tokens)
+
     def render(self) -> str:
+        saved = self.cost_usd - self.gated_cost_usd
+        share = (saved / self.cost_usd) if self.cost_usd else 0.0
         return (
             f"{self.messages} messages -> {self.events} events\n"
             f"  no event extracted: {self.empty_messages} ({self.empty_share:.1%})\n"
-            f"  cache hits: {self.cache_hits}\n"
-            f"  model time: {self.latency_ms_total / 1000:.1f}s"
+            f"  parse failures:     {self.parse_failures}\n"
+            f"  escalated to large: {self.escalated}\n"
+            f"  cache hits:         {self.cache_hits}\n"
+            f"  model time:         {self.latency_ms_total / 1000:.1f}s\n"
+            f"  tokens:             {self.input_tokens} in / {self.output_tokens} out\n"
+            f"\n"
+            f"  cost, ungated:      ${self.cost_usd:.4f}\n"
+            f"  cost behind a gate: ${self.gated_cost_usd:.4f}  "
+            f"({share:.0%} of spend was on messages that carried no state)\n"
+            f"\n"
+            f"  The gate is not built in V0. This is what one would have saved on this\n"
+            f"  corpus, at a 95/5 ratio we chose rather than measured."
         )
 
 
@@ -4231,28 +4373,36 @@ def run_corpus(
     for message in fixture.messages:
         by_thread.setdefault(message.thread_id, []).append(message)
 
-    def one(message: Message) -> tuple[str, list[Event], int]:
+    def one(message: Message):
         if cache is not None:
             hit = cache.get(ExtractionCache.key(extractor.version, message))
             if hit is not None:
-                return message.message_id, hit, -1
+                return message.message_id, hit, None
 
         thread = by_thread[message.thread_id]
         position = thread.index(message)
         result = extractor.extract(message, thread[:position], catalogue)
         if cache is not None:
             cache.put(ExtractionCache.key(extractor.version, message), result.events)
-        return message.message_id, result.events, result.latency_ms
+        return message.message_id, result.events, result
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         collected = list(pool.map(one, fixture.messages))
 
     log = EventLog()
-    for _, events, latency in sorted(collected, key=lambda row: row[0]):
-        if latency < 0:
+    for _, events, result in sorted(collected, key=lambda row: row[0]):
+        if result is None:
             stats.cache_hits += 1
         else:
-            stats.latency_ms_total += latency
+            stats.latency_ms_total += result.latency_ms
+            stats.input_tokens += result.input_tokens
+            stats.output_tokens += result.output_tokens
+            stats.parse_failures += int(result.parse_failed)
+            stats.escalated += int(result.model == LARGE_MODEL)
+            if events:
+                # Tokens a perfect gate would still have had to spend.
+                stats.gated_input_tokens += result.input_tokens
+                stats.gated_output_tokens += result.output_tokens
         if not events:
             stats.empty_messages += 1
         log.extend(events)
@@ -4274,6 +4424,10 @@ Add the subparser:
     ext_cmd.add_argument("--version", default="v0.1")
     ext_cmd.add_argument("--workers", type=int, default=8)
     ext_cmd.add_argument("--no-cache", action="store_true")
+    ext_cmd.add_argument("--escalate", type=float, default=None,
+                         help="re-run on the large model below this confidence")
+    ext_cmd.add_argument("--save", type=Path, default=None,
+                         help="write extracted events for `bs serve --events`")
 ```
 
 and the dispatch branch:
@@ -4285,11 +4439,19 @@ and the dispatch branch:
         fixture = load_fixture(args.fixture)
         labels = load_labels(args.labels)
         cache = None if args.no_cache else ExtractionCache(ROOT / "out" / f"cache_{args.version}.json")
-        extractor = AnthropicExtractor(version=args.version)
+        extractor = AnthropicExtractor(version=args.version, escalate_below=args.escalate)
         log, stats = run_corpus(fixture, extractor, CATALOGUE, args.workers, cache)
         print(stats.render())
         print()
         print(score(log.events(), labels).render())
+
+        if args.save:
+            args.save.parent.mkdir(parents=True, exist_ok=True)
+            args.save.write_text(
+                json.dumps([e.model_dump(mode="json") for e in log.ordered()], indent=2),
+                encoding="utf-8",
+            )
+            print(f"\n{len(log)} events written to {args.save}")
         return 0
 ```
 
@@ -4316,7 +4478,8 @@ Prompts are versioned files, so a change is a new file and a new number — neve
 
 **Files:**
 - Create: `prompts/v0.2.md`
-- Create: `out/scorecard-v0.1.txt`, `out/scorecard-v0.2.txt` (generated, gitignored)
+- Create: `fixtures/holdout/` — a second corpus at seed 8, for reporting
+- Create: `out/scorecard-*.txt` (generated, gitignored)
 - Test: `tests/test_prompt_versions.py`
 
 **Interfaces:**
@@ -4361,15 +4524,31 @@ uv run pytest tests/test_prompt_versions.py -v
 
 Expected: `FileNotFoundError` for `prompts/v0.2.md`.
 
-- [ ] **Step 3: Capture the v0.1 baseline**
+- [ ] **Step 3: Generate a held-out corpus**
+
+Iterating prompts against the same corpus you score on is overfitting, and on a
+generated fixture it is especially easy — the templates and noise rates are
+fixed, so a prompt can learn this seed's quirks. Tune on seed 7, report on seed 8.
 
 ```bash
-uv run bs extract --version v0.1 > out/scorecard-v0.1.txt && cat out/scorecard-v0.1.txt
+uv run bs generate --seed 8 --out fixtures/holdout
 ```
 
-Record the `state-mutating (all)` precision and recall. This is the number v0.2 must beat.
+- [ ] **Step 4: Capture the v0.1 baseline on both corpora**
 
-- [ ] **Step 4: Write `prompts/v0.2.md`**
+```bash
+mkdir -p out && uv run bs extract --version v0.1 > out/scorecard-v0.1.txt && cat out/scorecard-v0.1.txt
+```
+
+```bash
+uv run bs extract --version v0.1 --fixture fixtures/holdout/fixture.json --labels fixtures/holdout/labels.json > out/scorecard-v0.1-holdout.txt && cat out/scorecard-v0.1-holdout.txt
+```
+
+Record `state-mutating (all)` precision and recall from **both**. The held-out
+number is the one you report; the tuning number is the one you iterate against.
+A large gap between them is itself the finding.
+
+- [ ] **Step 5: Write `prompts/v0.2.md`**
 
 Copy `prompts/v0.1.md`, then make exactly these changes and no others — one change set per version, so the scorecard delta is attributable:
 
@@ -4391,7 +4570,7 @@ Note: this is a customer claiming a payment, not a payment rail reporting one. E
 
 2. Strengthen rule 4 to name the failure mode explicitly: *"A message that asks about delivery, hours, sizing, returns or price without naming goods and a quantity is not an order. Return an empty list."*
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [ ] **Step 6: Run the test to verify it passes**
 
 ```bash
 uv run pytest tests/test_prompt_versions.py -v
@@ -4399,19 +4578,39 @@ uv run pytest tests/test_prompt_versions.py -v
 
 Expected: 6 passed.
 
-- [ ] **Step 6: Score v0.2 and compare**
+- [ ] **Step 7: Score v0.2 on the tuning corpus, then on the held-out one**
 
 ```bash
 uv run bs extract --version v0.2 > out/scorecard-v0.2.txt && diff out/scorecard-v0.1.txt out/scorecard-v0.2.txt
 ```
 
-**Accept v0.2 only if state-mutating precision improves and recall does not fall more than 2 points.** The gate is asymmetric on purpose: a phantom order corrupts state and causes an oversell, a missed order under-counts and reconciles later. If v0.2 loses on precision, keep v0.1 as the default in `AnthropicExtractor` and record why in the commit message.
+```bash
+uv run bs extract --version v0.2 --fixture fixtures/holdout/fixture.json --labels fixtures/holdout/labels.json > out/scorecard-v0.2-holdout.txt && diff out/scorecard-v0.1-holdout.txt out/scorecard-v0.2-holdout.txt
+```
 
-- [ ] **Step 7: Commit**
+**Accept v0.2 only if state-mutating precision improves on the held-out corpus and recall does not fall more than 2 points there.** The gate is asymmetric on purpose: a phantom order corrupts state and causes an oversell, a missed order under-counts and reconciles later. An improvement that appears only on seed 7 is overfitting — say so and keep v0.1 as the default in `AnthropicExtractor`.
+
+- [ ] **Step 8: Measure what the cascade would buy**
+
+`escalate_below` re-runs low-confidence messages on `claude-opus-5`. Turn it on
+once and record the trade, so the parameter is either justified or deleted
+rather than left half-built:
+
+```bash
+uv run bs extract --version v0.2 --escalate 0.7 --no-cache > out/scorecard-v0.2-cascade.txt && diff out/scorecard-v0.2.txt out/scorecard-v0.2-cascade.txt
+```
+
+Report three numbers: how many messages escalated, the cost delta from
+`RunStats`, and the precision delta. This is the V2 cascade argument (PRD 2.2)
+run on real data at V0 scale. If escalation buys nothing here, that is a
+finding worth writing down — and a reason to drop `escalate_below` rather than
+carry a parameter nobody uses.
+
+- [ ] **Step 9: Commit**
 
 ```bash
 git add prompts/v0.2.md tests/test_prompt_versions.py
-git commit -m "feat: prompt v0.2 with worked examples; record scorecard delta"
+git commit -m "feat: prompt v0.2 with worked examples; held-out and cascade deltas recorded"
 ```
 
 ---
@@ -4944,7 +5143,9 @@ One process holds the log, the projection and the reservation book. Every mutati
 
 **Interfaces:**
 - Consumes: `log.EventLog`, `projection.project`, `reservations.ReservationBook`, `answers.answer_availability`, `health.corrupt`, `score.score`.
-- Produces: `Demo` (the in-memory session), `create_app(demo) -> FastAPI`, `app`. Endpoints: `GET /`, `POST /step`, `POST /ask`, `POST /reserve`, `POST /pay`, `POST /corrupt`, `POST /rebuild`, `GET /scorecard`, `GET /api/state`.
+- Produces: `Demo` (the in-memory session, with `Demo.mode` of `"extracted"` or `"replay"`), `create_app(demo) -> FastAPI`, `app`. Endpoints: `GET /`, `POST /step`, `POST /ask`, `POST /reserve`, `POST /pay`, `POST /corrupt`, `POST /rebuild`, `GET /scorecard`, `GET /api/state`.
+
+**The demo must be able to show real extractor output.** Replaying ground-truth labels makes a UI that can never be wrong, which is a puppet show — and any reviewer who opens `api.py` will say so. `Demo` therefore accepts pre-extracted events from `bs extract --save` and reveals them as their source message is stepped, so the screen shows what the model actually produced. Label replay stays as the no-API-key fallback for the Phase 0 slice and the test suite, and `Demo.mode` is surfaced in the UI so the two are never confused.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -5034,6 +5235,50 @@ def test_stepping_ingests_messages_without_a_model_call(client):
     body = client.post("/step").json()
     assert body["message"]["message_id"] == "msg_0001"
     assert body["cursor"] == 1
+
+
+def test_demo_without_events_runs_in_replay_mode(client):
+    assert client.get("/api/state").json()["mode"] == "replay"
+
+
+def test_demo_with_pre_extracted_events_runs_in_extracted_mode():
+    from business_state.extract.base import Candidate, build_events
+    from business_state.messages import Message
+    from business_state.schema import EventType, Provenance
+
+    fixture = load_fixture(FIXTURES / "slice_12.json")
+    source = next(m for m in fixture.messages if m.message_id == "msg_0003")
+    events = build_events(source, [Candidate(
+        type=EventType.ORDER_PLACED, confidence=0.77,
+        fields={"sku_ref": "black kurti", "size": "M", "quantity": 1,
+                "customer_ref": "+919000000042"})], CATALOGUE, "v0.1")
+
+    demo = Demo(fixture=fixture, labels=load_labels(FIXTURES / "slice_12_labels.json"),
+                catalogue=CATALOGUE, now=ist(2026, 8, 15, 15), events=events)
+    app = TestClient(create_app(demo))
+    assert app.get("/api/state").json()["mode"] == "extracted"
+
+
+def test_pre_extracted_events_are_revealed_not_preloaded():
+    from business_state.extract.base import Candidate, build_events
+    from business_state.schema import EventType
+
+    fixture = load_fixture(FIXTURES / "slice_12.json")
+    source = next(m for m in fixture.messages if m.message_id == "msg_0003")
+    events = build_events(source, [Candidate(
+        type=EventType.ORDER_PLACED, confidence=0.77,
+        fields={"sku_ref": "black kurti", "size": "M", "quantity": 1,
+                "customer_ref": "+919000000042"})], CATALOGUE, "v0.1")
+
+    demo = Demo(fixture=fixture, labels=load_labels(FIXTURES / "slice_12_labels.json"),
+                catalogue=CATALOGUE, now=ist(2026, 8, 15, 15), events=events)
+    app = TestClient(create_app(demo))
+
+    assert len(demo.log) == 0, "events must not be in the log before stepping"
+    seen = 0
+    for _ in range(4):
+        seen += len(app.post("/step").json().get("events", []))
+    assert seen == 1
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -5055,9 +5300,21 @@ Everything lives in memory. State is never mutated in place by a handler —
 every write appends to the log and calls `_reproject()`, which is the whole
 architectural claim rendered as a code path you can read.
 
-Extraction does not happen here. Events are pre-extracted (offline, by
-`bs extract`) or replayed from the committed labels, because a grounded read
-that waits on a model is a design failure, not a slow demo.
+Extraction does not happen here — a grounded read that waits on a model is a
+design failure, not a slow demo. Instead the demo runs in one of two modes:
+
+- **Extracted (preferred).** `bs extract --save out/events.json` writes real
+  extractor output offline; `bs serve --events out/events.json` reveals those
+  events as their source messages are stepped through. The UI then shows what
+  the model actually produced, mistakes included — a wrong resolution, a
+  missed order, a low-confidence proposal.
+- **Replay (fallback).** With no `--events` file, the demo replays the
+  committed ground-truth labels. This keeps the Phase 0 slice and the whole
+  test suite runnable with no API key, but it is *not* a demonstration of
+  extraction, and the UI says so.
+
+Never let the replay mode be presented as extractor output. It is a fixture
+playing itself back.
 """
 
 from __future__ import annotations
@@ -5081,6 +5338,7 @@ from business_state.messages import Fixture, Labels
 from business_state.projection import project
 from business_state.reservations import ReservationBook, ReservationRefused
 from business_state.schema import (
+    Event,
     EventType,
     PaymentReceivedPayload,
     Provenance,
@@ -5135,10 +5393,19 @@ class Demo:
         self.catalogue = catalogue
         self.now = now
         self.cursor = 0
-        self.log = EventLog(events or [])
         self.book = ReservationBook()
         self.corrupted: set[str] = set()
         self._event_counter = 5000
+
+        # Pre-extracted events are held back and revealed as their source
+        # message is stepped through — the log starts empty either way, so
+        # state always begins at opening stock.
+        self._pending: dict[str, list[Event]] = {}
+        for event in events or []:
+            self._pending.setdefault(event.source_message_id, []).append(event)
+        self.mode = "extracted" if self._pending else "replay"
+
+        self.log = EventLog()
         self.state: State = project(self.log.ordered(), catalogue, now)
         self._apply_corruption()
 
@@ -5161,31 +5428,37 @@ class Demo:
             return {"done": True, "cursor": self.cursor}
         message = self.fixture.messages[self.cursor]
         self.cursor += 1
+        added: list[Event] = []
 
-        # Replay the labelled truth for this message. No model in the read path.
-        index = self.labels.by_message().get(message.message_id, [])
-        added = []
-        for labelled in index:
-            event = make_event(
-                event_id=self._next_event_id(),
-                type=labelled.type,
-                source_message_id=message.message_id,
-                provenance=message.author,
-                confidence=0.9,
-                observed_at=message.sent_at,
-                payload=labelled.payload,
-                resolution=self.catalogue.resolve(
-                    getattr(labelled.payload, "sku_ref", "") or "",
-                    getattr(labelled.payload, "variant", None),
-                ),
-            )
-            if self.log.append(event):
-                added.append(event)
+        if self.mode == "extracted":
+            # Real extractor output, produced offline. No model in the read path.
+            added = [e for e in self._pending.get(message.message_id, []) if self.log.append(e)]
+        else:
+            # Fallback: replay the labelled truth. Not a demonstration of
+            # extraction, and the UI is required to label it as such.
+            for labelled in self.labels.by_message().get(message.message_id, []):
+                event = make_event(
+                    event_id=self._next_event_id(),
+                    type=labelled.type,
+                    source_message_id=message.message_id,
+                    provenance=message.author,
+                    confidence=0.9,
+                    observed_at=message.sent_at,
+                    payload=labelled.payload,
+                    resolution=self.catalogue.resolve(
+                        getattr(labelled.payload, "sku_ref", "") or "",
+                        getattr(labelled.payload, "variant", None),
+                    ),
+                )
+                if self.log.append(event):
+                    added.append(event)
+
         if added:
             self.reproject()
         return {
             "done": False,
             "cursor": self.cursor,
+            "mode": self.mode,
             "message": message.model_dump(mode="json"),
             "events": [e.model_dump(mode="json") for e in added],
         }
@@ -5197,6 +5470,7 @@ def create_app(demo: Demo) -> FastAPI:
     def _state_payload() -> dict:
         return {
             "as_of": demo.state.as_of.isoformat(),
+            "mode": demo.mode,
             "applied": demo.state.applied,
             "skipped_proposals": demo.state.skipped_proposals,
             "lines": {
@@ -5315,6 +5589,8 @@ def create_app(demo: Demo) -> FastAPI:
     serve_cmd = sub.add_parser("serve", help="run the demo UI")
     serve_cmd.add_argument("--fixture", type=Path, default=FIXTURES / "slice_12.json")
     serve_cmd.add_argument("--labels", type=Path, default=FIXTURES / "slice_12_labels.json")
+    serve_cmd.add_argument("--events", type=Path, default=None,
+                           help="real extractor output from `bs extract --save`")
     serve_cmd.add_argument("--port", type=int, default=8000)
 ```
 
@@ -5327,12 +5603,23 @@ and the dispatch branch:
         from business_state.api import Demo, create_app
         from business_state.clock import ist
 
+        from business_state.schema import Event
+
+        events = None
+        if args.events:
+            events = [
+                Event.model_validate(item)
+                for item in json.loads(args.events.read_text(encoding="utf-8"))
+            ]
+
         demo = Demo(
             fixture=load_fixture(args.fixture),
             labels=load_labels(args.labels),
             catalogue=CATALOGUE,
             now=ist(2026, 8, 15, 15),
+            events=events,
         )
+        print(f"mode: {demo.mode}")
         uvicorn.run(create_app(demo), host="127.0.0.1", port=args.port)
         return 0
 ```
@@ -5419,6 +5706,7 @@ One page, htmx, no build step. Five regions, plus the two additions the spec cal
 <header>
   <h1>Business State</h1>
   <span class="sub">V0 · synthetic fixtures · state is projected from the log, never written</span>
+  <span class="sub" id="mode"></span>
 </header>
 
 <main>
@@ -5480,6 +5768,10 @@ async function refreshState() {
   document.getElementById("state").innerHTML =
     `<tr><th>line</th><th>on hand</th><th>held</th><th>avail</th><th>health</th></tr>${rows}
      <tr><td colspan="5" class="who">applied ${data.applied} · proposals ignored ${data.skipped_proposals}</td></tr>`;
+
+  document.getElementById("mode").innerHTML = data.mode === "extracted"
+    ? `events: <b style="color:var(--ok)">real extractor output</b>`
+    : `events: <b style="color:var(--warn)">ground-truth replay</b> \u2014 not a demonstration of extraction`;
 }
 
 async function step() {
@@ -5574,6 +5866,7 @@ uv run bs serve
 
 Open `http://127.0.0.1:8000`. Verify by hand:
 
+0. The header reads **ground-truth replay** — this is the no-API-key fallback. Re-run with `--events` after Task 23 to see real extractor output, and check the header flips to **real extractor output**.
 1. **Step** through all 12 messages. Adversarial messages show a red border and their events show a `proposal` tag.
 2. **Ask (grounded)** returns a number and a read time in microseconds.
 3. **Ask (ungrounded)** returns fluent text marked "NOT grounded".
@@ -5891,10 +6184,15 @@ uv sync --extra dev
 cp .env.example .env      # add your ANTHROPIC_API_KEY
 uv run pytest             # the whole suite
 uv run bs generate --seed 7 --slice 30
-uv run bs extract         # real extraction over the corpus, scored
+uv run bs extract --version v0.2 --save out/events.json   # real extraction, scored
 uv run bs trace           # the exit criteria, executable
-uv run bs serve           # the demo at http://127.0.0.1:8000
+uv run bs serve --fixture fixtures/demo_slice.json --labels fixtures/labels.json --events out/events.json
 ```
+
+The demo runs at `http://127.0.0.1:8000`. With `--events` it shows **real
+extractor output**, mistakes included; without it, it replays ground-truth
+labels as a no-API-key fallback and the header says so. Never present the
+replay mode as evidence that extraction works.
 
 ## What this demonstrates
 
@@ -5905,6 +6203,9 @@ uv run bs serve           # the demo at http://127.0.0.1:8000
   log. "Rebuild from log" replays from zero and produces identical state.
 - **The read path is a lookup.** Microseconds, no model in the loop, and the
   measured number is on screen next to every answer.
+- **The cost model is measured, not asserted.** `bs extract` reports what the
+  run cost and what the same corpus would have cost behind a perfect gate —
+  the PRD's central economic claim, checked against real token counts.
 - **The trust boundary holds.** Customer-authored events cannot be confirmed —
   the Pydantic validator rejects the construction. Six adversarial messages
   produce proposals and move nothing.
@@ -5997,16 +6298,22 @@ All tests must pass. Fix failures at their cause — do not relax an assertion t
 - [ ] **Step 2: Regenerate and extract over the full corpus**
 
 ```bash
-uv run bs generate --seed 7 --slice 30 && uv run bs extract --version v0.2
+uv run bs generate --seed 7 --slice 30 && uv run bs extract --version v0.2 --save out/events.json
 ```
 
-Record the scorecard. Confirm the state-bearing share is near 5% and that `n` appears on every row.
+Record the scorecard and the cost report. Confirm the state-bearing share is
+near 5%, that `n` appears on every row, that parse failures are near zero, and
+that the courier share is near 3%.
 
-- [ ] **Step 3: Serve the demo against the generated slice**
+- [ ] **Step 3: Serve the demo against real extractor output**
 
 ```bash
-uv run bs serve --fixture fixtures/demo_slice.json --labels fixtures/labels.json
+uv run bs serve --fixture fixtures/demo_slice.json --labels fixtures/labels.json --events out/events.json
 ```
+
+The header must read **real extractor output**. If it says *ground-truth
+replay*, the `--events` file is missing or empty — fix that before showing
+anyone, because replay mode cannot demonstrate extraction.
 
 Click through all eight manual checks from Task 20, Step 2.
 
@@ -6019,6 +6326,9 @@ Work through the spec's section 11 and record a command and its output for each:
 - [ ] Adversarial messages confirm nothing — `uv run bs trace`
 - [ ] Rebuild from log produces identical state — `uv run bs trace`, and the UI button
 - [ ] Scorer emits precision and recall per type with `n` — `uv run bs extract`
+- [ ] Held-out precision reported alongside tuning precision — `out/scorecard-v0.2-holdout.txt`
+- [ ] Cost and gated-cost reported from real token counts — `uv run bs extract`
+- [ ] The demo runs on real extractor output, not label replay — header check in Step 3
 - [ ] The same seed reproduces the same fixture — `uv run pytest tests/test_generate.py`
 - [ ] The read path is under 50ms — `uv run pytest tests/test_answers.py`
 
