@@ -14,9 +14,11 @@ dist/
 build/
 
 # generated artefacts (regenerate with `uv run bs generate`)
-fixtures/*.json
-!fixtures/.gitkeep
+fixtures/**/*.json
 out/
+!fixtures/.gitkeep
+!fixtures/slice_12.json
+!fixtures/slice_12_labels.json
 
 # os
 .DS_Store
