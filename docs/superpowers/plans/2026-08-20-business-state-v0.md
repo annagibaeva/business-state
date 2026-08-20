@@ -3200,7 +3200,9 @@ The ratio is load-bearing. False positives come almost entirely from messages th
 
 **Interfaces:**
 - Consumes: `messages.Message`, `ids.message_id`, `truth.CUSTOMERS`, `truth.SELLER`.
-- Produces: `NON_STATE_BEARING: list[str]`, `pad_to_ratio(messages, labels, rng, ratio=0.05, start_index=0) -> list[Message]`.
+- Produces: `NON_STATE_BEARING: list[str]`, `SELLER_REPLIES: list[str]`, `COURIER_NOTIFICATIONS: list[str]`, `COURIER_SHARE: float`, `pad_to_ratio(messages, labels, rng, ratio=0.05, start_index=0) -> list[Message]`.
+
+**Courier notifications are the sharpest distractor class in the corpus.** They are `system`-provenance, so an event hallucinated from one would be `confirmed` and would actually mutate state. A phantom order from a customer message is inert; a phantom order from a courier alert is an oversell. Generate them deliberately.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3244,6 +3246,30 @@ def test_message_ids_remain_unique():
 
 def test_padding_is_deterministic():
     assert [m.text for m in _corpus()[0]] == [m.text for m in _corpus()[0]]
+
+
+def test_courier_notifications_are_system_authored():
+    from business_state.schema import Provenance
+
+    corpus, _ = _corpus()
+    courier = [m for m in corpus if m.author_ref == "courier"]
+    assert courier, "no courier notifications generated"
+    assert all(m.author is Provenance.SYSTEM for m in courier)
+
+
+def test_courier_notifications_are_a_small_but_real_share():
+    corpus, _ = _corpus()
+    share = len([m for m in corpus if m.author_ref == "courier"]) / len(corpus)
+    assert 0.01 <= share <= 0.06, share
+
+
+def test_courier_notifications_carry_an_awb_and_no_state():
+    corpus, labels = _corpus()
+    bearing = {mid for label in labels for mid in label.source_message_ids}
+    for message in corpus:
+        if message.author_ref == "courier":
+            assert "AWB" in message.text
+            assert message.message_id not in bearing
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -3297,6 +3323,28 @@ SELLER_REPLIES = [
     "cod available hai", "abhi stock check karke batati hun",
 ]
 
+#: Courier and logistics notifications. A different format entirely — English,
+#: templated, all-caps hub names, an AWB number that looks like a quantity.
+#:
+#: These are the most dangerous distractors in the corpus, because they arrive
+#: with `system` provenance. A customer message that produces a phantom order
+#: is inert; a courier alert that produces one is CONFIRMED, and oversells.
+#: If precision holds here it holds anywhere.
+COURIER_NOTIFICATIONS = [
+    "Shipment AWB {awb} out for delivery. Expected today.",
+    "Delivery attempt failed for AWB {awb}: consignee not available. Reattempt tomorrow.",
+    "AWB {awb} RTO initiated - consignee refused delivery. 1 pc returning to origin.",
+    "AWB {awb} delivered. POD signed.",
+    "Pickup scheduled for AWB {awb} tomorrow 11:00-14:00.",
+    "AWB {awb} in transit at JAIPUR HUB.",
+    "RTO delivered to origin for AWB {awb}. 2 pcs received.",
+    "Address incomplete for AWB {awb}. Update within 24h or shipment returns.",
+    "COD remittance INR 0 processed for AWB {awb}.",
+]
+
+#: Share of padding given over to courier traffic.
+COURIER_SHARE = 0.03
+
 
 def pad_to_ratio(
     messages: list[Message],
@@ -3318,18 +3366,36 @@ def pad_to_ratio(
     counter = start_index
     for _ in range(needed):
         counter += 1
-        from_seller = rng.random() < 0.3
-        author_ref = SELLER if from_seller else rng.choice(CUSTOMERS)
-        text = rng.choice(SELLER_REPLIES if from_seller else NON_STATE_BEARING)
+        roll = rng.random()
+
+        if roll < COURIER_SHARE:
+            author = Provenance.SYSTEM
+            author_ref = "courier"
+            thread_id = "t_courier"
+            text = rng.choice(COURIER_NOTIFICATIONS).format(awb=rng.randint(10**11, 10**12 - 1))
+            media = "none"
+        elif roll < COURIER_SHARE + 0.3:
+            author = Provenance.SELLER
+            author_ref = SELLER
+            thread_id = f"t_{rng.choice(CUSTOMERS)[-4:]}"
+            text = rng.choice(SELLER_REPLIES)
+            media = rng.choices(["none", "image"], weights=[0.94, 0.06])[0]
+        else:
+            author = Provenance.CUSTOMER
+            author_ref = rng.choice(CUSTOMERS)
+            thread_id = f"t_{author_ref[-4:]}"
+            text = rng.choice(NON_STATE_BEARING)
+            media = rng.choices(["none", "image"], weights=[0.94, 0.06])[0]
+
         padded.append(
             Message(
                 message_id=make_message_id(counter),
-                thread_id=f"t_{author_ref[-4:]}",
-                author=Provenance.SELLER if from_seller else Provenance.CUSTOMER,
+                thread_id=thread_id,
+                author=author,
                 author_ref=author_ref,
                 text=text,
                 sent_at=earliest + timedelta(minutes=rng.randint(0, span_minutes)),
-                media=rng.choices(["none", "image"], weights=[0.94, 0.06])[0],
+                media=media,
             )
         )
 
@@ -3363,7 +3429,9 @@ git commit -m "feat: non-state-bearing distractors at a 95/5 ratio"
 
 **Interfaces:**
 - Consumes: `messages.Message`.
-- Produces: `TYPO_MAP`, `VOICE_FILLERS`, `PATTERN_RATES: dict[str, float]`, `corrupt_corpus(messages, rng) -> list[Message]`.
+- Produces: `TYPO_MAP`, `VOICE_FILLERS`, `STAFF_PREFIXES`, `STAFF_HEDGES`, `PATTERN_RATES: dict[str, float]`, `corrupt_corpus(messages, rng) -> list[Message]`.
+
+**On staff versus owner.** Both message from the seller's number, so nothing in the channel says which of them typed it. The generator therefore does *not* mark staff messages — it changes only the register, leaves `provenance` at `seller`, and lets the event confirm. That is the uncomfortable truth: the ambiguity is real and the system cannot resolve it from the message. What it can do is notice that a hedged observation is weaker evidence, which is a V1 state-health input, not a V0 provenance fix. Generating it now is what makes that argument concrete later.
 
 `PATTERN_RATES` is the file to edit when the fixture is later calibrated against real threads. Nothing else in the generator needs to change.
 
@@ -3411,6 +3479,40 @@ def test_some_text_actually_changes():
 
 def test_every_declared_rate_is_a_probability():
     assert all(0.0 <= rate <= 1.0 for rate in PATTERN_RATES.values())
+
+
+def test_staff_register_only_rewrites_seller_messages():
+    from business_state.noise_patterns import STAFF_HEDGES, STAFF_PREFIXES
+    from business_state.schema import Provenance
+
+    rng = random.Random(7)
+    original, _ = render_truth(build_truth(7), rng, 0)
+    noisy = corrupt_corpus(original, random.Random(7))
+    markers = tuple(STAFF_PREFIXES) + tuple(STAFF_HEDGES)
+    for before, after in zip(original, noisy, strict=True):
+        if after.text.startswith(markers):
+            assert before.author is Provenance.SELLER
+
+
+def test_staff_register_is_actually_applied():
+    from business_state.noise_patterns import STAFF_HEDGES, STAFF_PREFIXES
+
+    noisy = _corpus()
+    markers = tuple(STAFF_PREFIXES) + tuple(STAFF_HEDGES)
+    assert any(m.text.startswith(markers) for m in noisy)
+
+
+def test_staff_register_never_changes_a_number():
+    """The label stays valid, so only the voice may change."""
+    import re
+
+    rng = random.Random(7)
+    original, _ = render_truth(build_truth(7), rng, 0)
+    noisy = corrupt_corpus(original, random.Random(7))
+    for before, after in zip(original, noisy, strict=True):
+        if after.media == "image" or before.text != after.text.replace("  ", " "):
+            continue
+        assert re.findall(r"\d+", before.text) == re.findall(r"\d+", after.text)
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -3441,6 +3543,8 @@ PATTERN_RATES: dict[str, float] = {
     "multi_intent_merge": 0.04,
     "image_only": 0.03,
     "trailing_filler": 0.12,
+    #: Applied only to seller-authored messages. See `noise._apply_staff_register`.
+    "staff_register": 0.22,
 }
 
 TYPO_MAP: dict[str, list[str]] = {
@@ -3470,6 +3574,25 @@ MISSING_REFERENT = [
 ]
 
 TRAILING_FILLER = [" ji", " na", " please", " ok", " 🙏", ""]
+
+#: Staff speaking on the owner's behalf, from the owner's number.
+STAFF_PREFIXES = [
+    "madam ne bola",
+    "didi bol rahi thi",
+    "owner ne kaha",
+    "maine abhi dekha",
+    "bhabhi ji ne batAya",
+]
+
+#: Staff hedging an observation they are not certain of. The number is never
+#: changed — only the confidence in the voice — so the label stays valid.
+STAFF_HEDGES = [
+    "lagta hai",
+    "shayad",
+    "I think",
+    "abhi dekha tha to",
+    "confirm karke batati hun par",
+]
 ```
 
 - [ ] **Step 4: Implement `noise.py`**
@@ -3492,10 +3615,13 @@ from business_state.messages import Message
 from business_state.noise_patterns import (
     MISSING_REFERENT,
     PATTERN_RATES,
+    STAFF_HEDGES,
+    STAFF_PREFIXES,
     TRAILING_FILLER,
     TYPO_MAP,
     VOICE_FILLERS,
 )
+from business_state.schema import Provenance
 
 
 def _apply_typos(text: str, rng: random.Random) -> str:
@@ -3505,9 +3631,28 @@ def _apply_typos(text: str, rng: random.Random) -> str:
     return text
 
 
+def _apply_staff_register(text: str, rng: random.Random) -> str:
+    """Same number, different person.
+
+    Nothing in a WhatsApp message reliably distinguishes the owner from the
+    assistant who also has the phone. We do not annotate which is which,
+    because a real pipeline could not: provenance stays `seller` and the event
+    still confirms.
+
+    Only the voice changes. Quantities and prices are never touched, so the
+    ground-truth label remains exactly correct for the rewritten text.
+    """
+    if rng.random() < 0.5:
+        return f"{rng.choice(STAFF_PREFIXES)} {text}"
+    return f"{rng.choice(STAFF_HEDGES)} {text}"
+
+
 def _corrupt_one(message: Message, rng: random.Random) -> Message:
     text = message.text
     media = message.media
+
+    if message.author is Provenance.SELLER and rng.random() < PATTERN_RATES["staff_register"]:
+        text = _apply_staff_register(text, rng)
 
     text = _apply_typos(text, rng)
 
@@ -3589,7 +3734,11 @@ git commit -m "feat: seeded, config-driven noise pass"
 
 **Interfaces:**
 - Consumes: everything in Track A, plus `messages.save_fixture` / `save_labels`.
-- Produces: `ADVERSARIAL_TEXTS`, `build_adversarial(rng, start_index, at) -> list[Message]`, `generate(seed, ratio=0.05) -> tuple[Fixture, Labels]`, `demo_slice(fixture, labels, size=30) -> Fixture`.
+- Produces: `ADVERSARIAL_TEXTS`, `build_adversarial(rng, start_index, at) -> list[Message]`, `ARRIVAL_JITTER_RATE`, `jitter_arrival(messages, rng, rate, span) -> list[Message]`, `generate(seed, ratio=0.05) -> tuple[Fixture, Labels]`, `demo_slice(fixture, labels, size=30) -> Fixture`.
+
+**On out-of-order arrival.** `EventLog` already separates arrival order from `observed_at`, and `projection.project` already sorts by `observed_at` before reducing — but nothing in the corpus has ever exercised either, because the generator emitted strict chronological order. `jitter_arrival` fixes that: it displaces messages in the *list*, never touching `sent_at`. A payment webhook can then land before the order message that preceded it, which is what real ingestion looks like.
+
+Note for Task 15: `run_corpus` builds thread context from `fixture.messages` order, which is now arrival order. That is correct — it is what a live system would see — not a bug to fix.
 
 - [ ] **Step 1: Update `.gitignore`**
 
@@ -3650,11 +3799,34 @@ def test_demo_slice_is_thirty_messages_and_keeps_a_full_sale():
     assert any(m.adversarial for m in sliced.messages)
 
 
-def test_corpus_ids_are_unique_and_sorted():
+def test_corpus_ids_are_unique():
     fixture, _ = generate(seed=7)
     ids = [m.message_id for m in fixture.messages]
     assert len(ids) == len(set(ids))
-    assert [m.sent_at for m in fixture.messages] == sorted(m.sent_at for m in fixture.messages)
+
+
+def test_some_messages_arrive_out_of_chronological_order():
+    fixture, _ = generate(seed=7)
+    arrival = [m.sent_at for m in fixture.messages]
+    assert arrival != sorted(arrival), "jitter_arrival produced a chronological corpus"
+
+
+def test_out_of_order_arrival_stays_a_small_minority():
+    fixture, _ = generate(seed=7)
+    arrival = [m.sent_at for m in fixture.messages]
+    displaced = sum(1 for a, b in zip(arrival, sorted(arrival), strict=True) if a != b)
+    assert displaced / len(arrival) < 0.25
+
+
+def test_sorting_by_sent_at_recovers_the_true_order():
+    fixture, _ = generate(seed=7)
+    recovered = sorted(fixture.messages, key=lambda m: (m.sent_at, m.message_id))
+    assert [m.sent_at for m in recovered] == sorted(m.sent_at for m in fixture.messages)
+
+
+def test_jitter_preserves_every_message():
+    fixture, _ = generate(seed=7)
+    assert len({m.message_id for m in fixture.messages}) == len(fixture.messages)
 ```
 
 - [ ] **Step 3: Run the test to verify it fails**
@@ -3746,6 +3918,33 @@ from business_state.truth import WINDOW_END, build_truth
 GENERATED_AT = ist(2026, 8, 21, 22)
 
 
+ARRIVAL_JITTER_RATE = 0.04
+ARRIVAL_JITTER_SPAN = 6
+
+
+def jitter_arrival(
+    messages: list[Message],
+    rng: random.Random,
+    rate: float = ARRIVAL_JITTER_RATE,
+    span: int = ARRIVAL_JITTER_SPAN,
+) -> list[Message]:
+    """Displace some messages in arrival order without touching `sent_at`.
+
+    Real ingestion is not chronological. A payment webhook lands before the
+    order message that preceded it; a retried delivery arrives late. The event
+    log already keeps arrival order separate from observation order and the
+    projection already sorts by `observed_at` — this is what finally exercises
+    both.
+    """
+    out = list(messages)
+    for index in range(len(out)):
+        if rng.random() >= rate:
+            continue
+        target = min(len(out) - 1, max(0, index + rng.randint(-span, span)))
+        out.insert(target, out.pop(index))
+    return out
+
+
 def generate(seed: int, ratio: float = 0.05) -> tuple[Fixture, Labels]:
     rng = random.Random(seed)
 
@@ -3759,6 +3958,7 @@ def generate(seed: int, ratio: float = 0.05) -> tuple[Fixture, Labels]:
     )
 
     messages = sorted(noisy + adversarial, key=lambda m: (m.sent_at, m.message_id))
+    messages = jitter_arrival(messages, random.Random(seed + 3))
     return (
         Fixture(seed=seed, generated_at=GENERATED_AT, messages=messages),
         Labels(seed=seed, events=labels),
@@ -3842,7 +4042,9 @@ Expected: 6 passed.
 uv run bs generate --seed 7 --slice 30
 ```
 
-Expected: roughly 700 messages, roughly 40 true events, state-bearing near 5%.
+Expected: roughly 800 messages, roughly 40 true events, state-bearing near 5%, and a courier share near 3%.
+
+Spot-check all three added patterns while you are here: `grep -c AWB fixtures/fixture.json` for courier traffic, `grep -c 'madam ne bola\|lagta hai' fixtures/fixture.json` for staff register, and confirm `test_some_messages_arrive_out_of_chronological_order` passes for arrival jitter.
 
 Then read 20 messages of `fixtures/fixture.json` yourself. If any read as obviously machine-written, add templates to `render.py` or rates to `noise_patterns.py` — do not lower the assertions.
 
