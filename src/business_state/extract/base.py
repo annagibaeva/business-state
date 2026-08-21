@@ -25,6 +25,7 @@ from business_state.schema import (
     OrderPlacedPayload,
     PaymentReceivedPayload,
     PriceQuotedPayload,
+    Provenance,
     StockObservedPayload,
     StockReceivedPayload,
     Variant,
@@ -146,17 +147,30 @@ def build_events(
         kwargs = {k: v for k, v in raw.items() if k in payload_cls.model_fields}
         if "variant" in payload_cls.model_fields:
             kwargs["variant"] = variant
-        if candidate.type is EventType.ORDER_PLACED and not kwargs.get("customer_ref"):
-            kwargs["customer_ref"] = message.author_ref
-        if candidate.type is EventType.PAYMENT_RECEIVED and not kwargs.get("customer_ref"):
-            kwargs["customer_ref"] = message.author_ref
+        # Identity is trust territory, not language, so the two provenances are
+        # handled asymmetrically. A customer cannot speak for anyone else: a
+        # customer-authored candidate's customer_ref is always overwritten with
+        # the sender's own ref, discarding any model-supplied value outright.
+        # A seller is trusted to name a third party ("order for +9199...,
+        # ship tomorrow"), so a seller/system-authored candidate keeps its
+        # supplied value and only falls back to author_ref when absent.
+        if candidate.type in (EventType.ORDER_PLACED, EventType.PAYMENT_RECEIVED):
+            if message.author is Provenance.CUSTOMER:
+                kwargs["customer_ref"] = message.author_ref
+            elif not kwargs.get("customer_ref"):
+                kwargs["customer_ref"] = message.author_ref
 
         try:
             payload = payload_cls(**kwargs)
         except ValidationError:
             continue  # a malformed candidate is dropped, never patched
 
-        resolution = catalogue.resolve(sku_ref, variant) if sku_ref else None
+        # Branch on presence, not truthiness: sku_ref="" is a candidate that
+        # named no SKU legibly, and catalogue.resolve("") correctly reports
+        # that as unresolved rather than silently omitting a Resolution.
+        # Only a payload with no sku_ref field at all (e.g. payment_received)
+        # legitimately carries resolution=None.
+        resolution = catalogue.resolve(sku_ref, variant) if sku_ref is not None else None
 
         events.append(
             make_event(

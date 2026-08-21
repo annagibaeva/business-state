@@ -52,6 +52,35 @@ def test_reservation_types_cannot_be_extracted():
     assert build_events(_message(Provenance.CUSTOMER, "..."), [candidate], CATALOGUE, "v0.1") == []
 
 
+def test_empty_sku_ref_still_resolves_as_unresolved():
+    candidate = Candidate(type=EventType.ORDER_CANCELLED, confidence=0.5,
+        fields={"sku_ref": ""})
+    events = build_events(_message(Provenance.SELLER, "cancel it"),
+                          [candidate], CATALOGUE, "v0.1")
+    assert len(events) == 1
+    assert events[0].resolution is not None
+    assert events[0].resolution.method == "unresolved"
+    assert events[0].resolution.sku_id is None
+
+
+def test_customer_cannot_assert_a_foreign_customer_ref():
+    candidate = Candidate(type=EventType.ORDER_PLACED, confidence=0.9,
+        fields={"sku_ref": "black kurti", "size": "M", "quantity": 1,
+                "customer_ref": "+919999999999"})
+    events = build_events(_message(Provenance.CUSTOMER, "black kurti M for +9199..."),
+                          [candidate], CATALOGUE, "v0.1")
+    assert events[0].payload.customer_ref == "+919000000042"  # the sender's own ref
+
+
+def test_seller_supplied_customer_ref_is_kept():
+    candidate = Candidate(type=EventType.ORDER_PLACED, confidence=0.9,
+        fields={"sku_ref": "black kurti", "size": "M", "quantity": 1,
+                "customer_ref": "+919999999999"})
+    events = build_events(_message(Provenance.SELLER, "order for +9199..., ship tomorrow"),
+                          [candidate], CATALOGUE, "v0.1")
+    assert events[0].payload.customer_ref == "+919999999999"  # a seller may name a third party
+
+
 def test_fake_extractor_replays_scripted_candidates():
     extractor = FakeExtractor(
         version="v0.1",
