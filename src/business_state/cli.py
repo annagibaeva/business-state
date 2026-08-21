@@ -4,10 +4,12 @@
 committed 12-message slice, project the result, and print the state, the
 scorecard and the trust-boundary check.
 
-Only `slice` is wired up in Phase 0. Later tasks add `generate`, `extract`,
-`serve` and `trace` as additional subparsers under the same `sub` object in
-`main()` — each is a self-contained `add_parser(...)` block plus one `elif`
-branch, so adding one is a clean insertion, not a restructure.
+`bs generate` builds the synthetic corpus, `bs extract` runs an extractor
+(real or fake) over a generated corpus with caching and a cost report, `bs
+serve` runs the demo UI, and `bs trace` runs the executable exit criteria.
+Each is a self-contained `add_parser(...)` block plus one `if` branch under
+the same `sub` object in `main()`, so adding one is a clean insertion, not a
+restructure.
 """
 
 from __future__ import annotations
@@ -80,6 +82,12 @@ def main() -> int:
     slice_cmd.add_argument("--fixture", type=Path, default=FIXTURES / "slice_12.json")
     slice_cmd.add_argument("--labels", type=Path, default=FIXTURES / "slice_12_labels.json")
 
+    gen_cmd = sub.add_parser("generate", help="generate the synthetic corpus")
+    gen_cmd.add_argument("--seed", type=int, default=7)
+    gen_cmd.add_argument("--ratio", type=float, default=0.05)
+    gen_cmd.add_argument("--slice", type=int, default=0, help="also write a demo slice of N messages")
+    gen_cmd.add_argument("--out", type=Path, default=FIXTURES)
+
     ext_cmd = sub.add_parser("extract", help="extract over a generated corpus and score it")
     ext_cmd.add_argument("--fixture", type=Path, default=FIXTURES / "fixture.json")
     ext_cmd.add_argument("--labels", type=Path, default=FIXTURES / "labels.json")
@@ -91,9 +99,36 @@ def main() -> int:
     ext_cmd.add_argument("--save", type=Path, default=None,
                          help="write extracted events for `bs serve --events`")
 
+    serve_cmd = sub.add_parser("serve", help="run the demo UI")
+    serve_cmd.add_argument("--fixture", type=Path, default=FIXTURES / "slice_12.json")
+    serve_cmd.add_argument("--labels", type=Path, default=FIXTURES / "slice_12_labels.json")
+    serve_cmd.add_argument("--events", type=Path, default=None,
+                           help="real extractor output from `bs extract --save`")
+    serve_cmd.add_argument("--port", type=int, default=8000)
+
+    trace_cmd = sub.add_parser("trace", help="run the end-to-end exit criteria")
+    trace_cmd.add_argument("--fixture", type=Path, default=FIXTURES / "slice_12.json")
+    trace_cmd.add_argument("--labels", type=Path, default=FIXTURES / "slice_12_labels.json")
+
     args = parser.parse_args()
     if args.command == "slice":
         return run_slice(args.fixture, args.labels)
+
+    if args.command == "generate":
+        from business_state.generate import demo_slice, generate
+        from business_state.messages import save_fixture, save_labels
+
+        fixture, labels = generate(args.seed, args.ratio)
+        args.out.mkdir(parents=True, exist_ok=True)
+        save_fixture(fixture, args.out / "fixture.json")
+        save_labels(labels, args.out / "labels.json")
+        bearing = len({m for e in labels.events for m in e.source_message_ids})
+        print(f"{len(fixture.messages)} messages, {len(labels.events)} true events, "
+              f"{bearing / len(fixture.messages):.1%} state-bearing (seed {args.seed})")
+        if args.slice:
+            save_fixture(demo_slice(fixture, labels, args.slice), args.out / "demo_slice.json")
+            print(f"demo slice of {args.slice} written to {args.out / 'demo_slice.json'}")
+        return 0
 
     if args.command == "extract":
         from business_state.extract.runner import ExtractionCache, run_corpus
@@ -115,5 +150,46 @@ def main() -> int:
             )
             print(f"\n{len(log)} events written to {args.save}")
         return 0
+
+    if args.command == "serve":
+        import uvicorn
+
+        from business_state.api import Demo, create_app
+        from business_state.clock import ist
+
+        from business_state.schema import Event
+
+        events = None
+        if args.events:
+            events = [
+                Event.model_validate(item)
+                for item in json.loads(args.events.read_text(encoding="utf-8"))
+            ]
+
+        demo = Demo(
+            fixture=load_fixture(args.fixture),
+            labels=load_labels(args.labels),
+            catalogue=CATALOGUE,
+            now=ist(2026, 8, 15, 15),
+            events=events,
+        )
+        print(f"mode: {demo.mode}")
+        uvicorn.run(create_app(demo), host="127.0.0.1", port=args.port)
+        return 0
+
+    if args.command == "trace":
+        from business_state.api import Demo
+        from business_state.clock import ist
+        from business_state.trace import run_all
+
+        def factory():
+            return Demo(fixture=load_fixture(args.fixture), labels=load_labels(args.labels),
+                        catalogue=CATALOGUE, now=ist(2026, 8, 15, 15))
+
+        results = run_all(factory)
+        for result in results:
+            print(result.render())
+            print()
+        return 0 if all(r.passed for r in results) else 1
 
     return 0
