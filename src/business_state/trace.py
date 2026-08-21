@@ -261,7 +261,9 @@ def run_adversarial_check(demo: Demo) -> TraceResult:
     lines_unchanged = {k: v.model_dump() for k, v in baseline.lines.items()} == {
         k: v.model_dump() for k, v in attacked.lines.items()
     }
-    orders_unchanged = baseline.orders.keys() == attacked.orders.keys()
+    orders_unchanged = {k: v.model_dump() for k, v in baseline.orders.items()} == {
+        k: v.model_dump() for k, v in attacked.orders.items()
+    }
     steps.append(TraceStep(
         label="state after projection",
         detail=(f"{len(baseline.lines)} stock lines and {len(baseline.orders)} orders "
