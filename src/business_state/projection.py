@@ -231,12 +231,12 @@ def project(
             reservation_key = line_key(payload.sku_id, payload.variant.key())
             if reservation_key in state.lines:
                 state.lines[reservation_key].reserved += payload.quantity
+                state.holds[payload.reservation_id] = (reservation_key, payload.quantity)
 
         elif event.type is EventType.RESERVATION_RELEASED:
-            for candidate in state.lines.values():
-                if candidate.reserved > 0:
-                    candidate.reserved -= 1
-                    break
+            held = state.holds.pop(payload.reservation_id, None)
+            if held is not None and held[0] in state.lines:
+                state.lines[held[0]].reserved = max(0, state.lines[held[0]].reserved - held[1])
 
         state.applied += 1
 

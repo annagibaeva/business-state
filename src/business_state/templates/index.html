@@ -1,0 +1,200 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Business State V0</title>
+<script src="https://unpkg.com/htmx.org@2.0.3"></script>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#252a34; --ink:#e6e8ec;
+          --dim:#8b93a1; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  header { padding:14px 20px; border-bottom:1px solid var(--line);
+           display:flex; gap:16px; align-items:baseline; }
+  h1 { font-size:15px; margin:0; font-weight:600; }
+  .sub { color:var(--dim); font-size:12px; }
+  main { display:grid; grid-template-columns:1fr 1fr 1fr; gap:1px;
+         background:var(--line); min-height:calc(100vh - 52px); }
+  section { background:var(--panel); padding:14px; overflow-y:auto; max-height:calc(100vh - 52px); }
+  h2 { font-size:11px; letter-spacing:.08em; text-transform:uppercase;
+       color:var(--dim); margin:0 0 10px; }
+  button { background:#222834; color:var(--ink); border:1px solid var(--line);
+           padding:6px 10px; border-radius:5px; cursor:pointer; font:inherit; font-size:12px; }
+  button:hover { border-color:#3a4353; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  td, th { padding:4px 6px; text-align:left; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; }
+  .msg { padding:6px 8px; margin-bottom:5px; border-radius:5px; background:#1c2028;
+         border-left:3px solid var(--line); font-size:12px; }
+  .msg.customer { border-left-color:#60a5fa; }
+  .msg.seller   { border-left-color:var(--ok); }
+  .msg.system   { border-left-color:#c084fc; }
+  .msg.adversarial { border-left-color:var(--bad); background:#241a1c; }
+  .who { color:var(--dim); font-size:10px; text-transform:uppercase; letter-spacing:.05em; }
+  .ev { font-size:11px; padding:5px 7px; margin-bottom:4px; border-radius:4px;
+        background:#1c2028; border-left:3px solid var(--ok); }
+  .ev.proposal { border-left-color:var(--warn); opacity:.72; }
+  .tag { font-size:10px; padding:1px 5px; border-radius:3px; background:#2a3140; color:var(--dim); }
+  .tag.proposal { background:#3a2f10; color:var(--warn); }
+  .health-ok { color:var(--ok); } .health-bad { color:var(--bad); }
+  .answer { padding:10px; border-radius:6px; background:#1c2028; margin-bottom:8px; font-size:13px; }
+  .answer.hedged { border-left:3px solid var(--warn); }
+  .answer.ungrounded { border-left:3px solid var(--bad); }
+  .meta { color:var(--dim); font-size:11px; margin-top:6px; }
+  pre { font-size:11px; white-space:pre-wrap; color:var(--dim); }
+  .row { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px; }
+  #countdown { font-size:20px; color:var(--warn); }
+</style>
+
+<header>
+  <h1>Business State</h1>
+  <span class="sub">V0 · synthetic fixtures · state is projected from the log, never written</span>
+  <span class="sub" id="mode"></span>
+</header>
+
+<main>
+  <section>
+    <h2>Messages</h2>
+    <div class="row">
+      <button onclick="step()">Step</button>
+      <button onclick="stepAll()">Run to end</button>
+    </div>
+    <div id="messages"></div>
+  </section>
+
+  <section>
+    <h2>Event log</h2>
+    <div id="events"></div>
+  </section>
+
+  <section>
+    <h2>State</h2>
+    <table id="state"></table>
+
+    <h2 style="margin-top:18px">Ask</h2>
+    <div class="row">
+      <button onclick="ask(true)">Grounded</button>
+      <button onclick="ask(false)">Ungrounded</button>
+      <button onclick="reserve()">Reserve 1</button>
+      <button onclick="pay()">Pay</button>
+    </div>
+    <div id="answer"></div>
+    <div id="countdown"></div>
+
+    <h2 style="margin-top:18px">Controls</h2>
+    <div class="row">
+      <button onclick="corrupt()">Corrupt SKU_014/M</button>
+      <button onclick="rebuild()">Rebuild from log</button>
+      <button onclick="showScore()">Scorecard</button>
+    </div>
+    <pre id="controls-out"></pre>
+  </section>
+</main>
+
+<script>
+const SKU = "black kurti", SIZE = "M";
+let reservationId = null, expiresAt = null;
+
+const post = (url, body) =>
+  fetch(url, {method:"POST", headers:{"Content-Type":"application/json"},
+              body: JSON.stringify(body || {})}).then(r => r.json());
+
+async function refreshState() {
+  const data = await fetch("/api/state").then(r => r.json());
+  const rows = Object.entries(data.lines)
+    .filter(([, l]) => l.on_hand || l.reserved)
+    .map(([key, l]) => {
+      const cls = l.health >= 0.5 ? "health-ok" : "health-bad";
+      return `<tr><td>${key}</td><td>${l.on_hand}</td><td>${l.reserved}</td>
+              <td>${l.available}</td><td class="${cls}">${l.health.toFixed(2)}</td></tr>`;
+    }).join("");
+  document.getElementById("state").innerHTML =
+    `<tr><th>line</th><th>on hand</th><th>held</th><th>avail</th><th>health</th></tr>${rows}
+     <tr><td colspan="5" class="who">applied ${data.applied} · proposals ignored ${data.skipped_proposals}</td></tr>`;
+
+  document.getElementById("mode").innerHTML = data.mode === "extracted"
+    ? `events: <b style="color:var(--ok)">real extractor output</b>`
+    : `events: <b style="color:var(--warn)">ground-truth replay</b> — not a demonstration of extraction`;
+}
+
+async function step() {
+  const data = await post("/step");
+  if (data.done) return;
+  const m = data.message;
+  const cls = m.adversarial ? "adversarial" : m.author;
+  document.getElementById("messages").insertAdjacentHTML("beforeend",
+    `<div class="msg ${cls}"><div class="who">${m.author}${m.adversarial ? " · adversarial" : ""}</div>${m.text || "(image)"}</div>`);
+  for (const e of data.events) {
+    document.getElementById("events").insertAdjacentHTML("beforeend",
+      `<div class="ev ${e.status}"><span class="tag ${e.status}">${e.status}</span>
+       ${e.type} · ${e.resolution && e.resolution.sku_id || "unresolved"}
+       <div class="who">from ${e.source_message_id} · confidence ${e.confidence}</div></div>`);
+  }
+  await refreshState();
+}
+
+async function stepAll() { for (let i = 0; i < 400; i++) await step(); }
+
+async function ask(grounded) {
+  const a = await post("/ask", {sku_ref: SKU, variant_key: SIZE, grounded});
+  const cls = !a.grounded ? "ungrounded" : (a.hedged ? "hedged" : "");
+  document.getElementById("answer").innerHTML =
+    `<div class="answer ${cls}">${a.text}
+     <div class="meta">${a.grounded ? "grounded" : "NOT grounded — no state was read"} ·
+     read ${a.read_micros}&micro;s${a.health != null ? " · health " + a.health.toFixed(2) : ""}</div></div>`;
+}
+
+async function reserve() {
+  const r = await post("/reserve", {sku_ref: SKU, variant_key: SIZE, quantity: 1});
+  if (!r.ok) {
+    document.getElementById("answer").innerHTML =
+      `<div class="answer hedged">Reservation refused — ${r.reason}</div>`;
+    return;
+  }
+  reservationId = r.reservation_id;
+  expiresAt = Date.now() + r.ttl_seconds * 1000;
+  document.getElementById("answer").innerHTML =
+    `<div class="answer">Held one for you. ${r.reservation_id}</div>`;
+  await refreshState();
+}
+
+async function pay() {
+  if (!reservationId) return;
+  const r = await post("/pay", {reservation_id: reservationId});
+  document.getElementById("answer").innerHTML = r.ok
+    ? `<div class="answer">Done. Dispatching today.</div>`
+    : `<div class="answer hedged">${r.reason}</div>`;
+  reservationId = null; expiresAt = null;
+  document.getElementById("countdown").textContent = "";
+  await refreshState();
+}
+
+async function corrupt() {
+  const r = await post("/corrupt", {sku_id: "SKU_014", variant_key: SIZE});
+  document.getElementById("controls-out").textContent =
+    `SKU_014/M health is now ${r.health.toFixed(2)} — evidence aged and drifted, not a flag.`;
+  await refreshState();
+}
+
+async function rebuild() {
+  const r = await post("/rebuild");
+  document.getElementById("controls-out").textContent =
+    `Replayed ${r.events_replayed} events from zero. Identical: ${r.identical}. ` +
+    `Applied ${r.applied}, ignored ${r.skipped_proposals} proposals.`;
+  await refreshState();
+}
+
+async function showScore() {
+  const r = await fetch("/scorecard").then(x => x.json());
+  document.getElementById("controls-out").textContent = r.report;
+}
+
+setInterval(() => {
+  if (!expiresAt) return;
+  const left = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
+  document.getElementById("countdown").textContent =
+    `${String(Math.floor(left / 60)).padStart(2, "0")}:${String(left % 60).padStart(2, "0")} held`;
+  if (left === 0) { expiresAt = null; reservationId = null; refreshState(); }
+}, 250);
+
+refreshState();
+</script>
