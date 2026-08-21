@@ -13,6 +13,7 @@ branch, so adding one is a clean insertion, not a restructure.
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from pathlib import Path
 
@@ -79,7 +80,40 @@ def main() -> int:
     slice_cmd.add_argument("--fixture", type=Path, default=FIXTURES / "slice_12.json")
     slice_cmd.add_argument("--labels", type=Path, default=FIXTURES / "slice_12_labels.json")
 
+    ext_cmd = sub.add_parser("extract", help="extract over a generated corpus and score it")
+    ext_cmd.add_argument("--fixture", type=Path, default=FIXTURES / "fixture.json")
+    ext_cmd.add_argument("--labels", type=Path, default=FIXTURES / "labels.json")
+    ext_cmd.add_argument("--version", default="v0.1")
+    ext_cmd.add_argument("--workers", type=int, default=8)
+    ext_cmd.add_argument("--no-cache", action="store_true")
+    ext_cmd.add_argument("--escalate", type=float, default=None,
+                         help="re-run on the large model below this confidence")
+    ext_cmd.add_argument("--save", type=Path, default=None,
+                         help="write extracted events for `bs serve --events`")
+
     args = parser.parse_args()
     if args.command == "slice":
         return run_slice(args.fixture, args.labels)
+
+    if args.command == "extract":
+        from business_state.extract.runner import ExtractionCache, run_corpus
+
+        fixture = load_fixture(args.fixture)
+        labels = load_labels(args.labels)
+        cache = None if args.no_cache else ExtractionCache(ROOT / "out" / f"cache_{args.version}.json")
+        extractor = AnthropicExtractor(version=args.version, escalate_below=args.escalate)
+        log, stats = run_corpus(fixture, extractor, CATALOGUE, args.workers, cache)
+        print(stats.render())
+        print()
+        print(score(log.events(), labels).render())
+
+        if args.save:
+            args.save.parent.mkdir(parents=True, exist_ok=True)
+            args.save.write_text(
+                json.dumps([e.model_dump(mode="json") for e in log.ordered()], indent=2),
+                encoding="utf-8",
+            )
+            print(f"\n{len(log)} events written to {args.save}")
+        return 0
+
     return 0
