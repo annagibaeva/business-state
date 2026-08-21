@@ -54,6 +54,10 @@ class State(_Strict):
     lines: dict[str, StockLine] = Field(default_factory=dict)
     evidence: dict[str, Evidence] = Field(default_factory=dict)
     orders: dict[str, OrderRecord] = Field(default_factory=dict)
+    #: reservation_id -> (line_key, quantity), so a release can find and
+    #: undo the exact hold it created rather than guessing which line to
+    #: decrement.
+    holds: dict[str, tuple[str, int]] = Field(default_factory=dict)
     as_of: datetime
     applied: int = 0
     skipped_proposals: int = 0
