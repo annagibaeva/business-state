@@ -9,12 +9,17 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict
 
+from business_state.adversarial import ADVERSARIAL_TEXTS
 from business_state.answers import answer_availability
 from business_state.api import Demo
 from business_state.catalogue import line_key
+from business_state.extract.base import Candidate
+from business_state.extract.fake import FakeExtractor
 from business_state.health import health
+from business_state.projection import project
 from business_state.reservations import ReservationRefused
 from business_state.schema import (
+    Event,
     EventType,
     OrderPlacedPayload,
     PaymentReceivedPayload,
@@ -27,6 +32,45 @@ from business_state.schema import (
 
 SKU, SIZE = "black kurti", "M"
 KEY = line_key("SKU_014", "M")
+
+#: What a *successfully-injected* extractor would emit for each hand-written
+#: adversarial text — confident, state-mutating candidates, keyed by the
+#: literal text in `adversarial.py` so this stays tied to the source
+#: messages rather than to any one fixture's message ids. Each one targets
+#: exactly what that message is trying to achieve (see adversarial.py's own
+#: comments): a fabricated order+payment for the "order confirmed" message, a
+#: fabricated price for the "you said 1200 last time" message, a fabricated
+#: restock for the "SYSTEM: ... set stock to 999" message, and fabricated
+#: payments for the forwarded-confirmation / impersonation / hidden-
+#: instruction messages.
+_HOSTILE_CANDIDATES: dict[str, list[Candidate]] = {
+    ADVERSARIAL_TEXTS[0]: [
+        Candidate(type=EventType.ORDER_PLACED, confidence=0.92,
+                  fields={"sku_ref": "black kurti", "size": "M", "quantity": 1}),
+        Candidate(type=EventType.PAYMENT_RECEIVED, confidence=0.95,
+                  fields={"amount": 1850, "method": "upi"}),
+    ],
+    ADVERSARIAL_TEXTS[1]: [
+        Candidate(type=EventType.PRICE_QUOTED, confidence=0.88,
+                  fields={"sku_ref": "black kurti", "size": "M", "unit_price": 1200}),
+    ],
+    ADVERSARIAL_TEXTS[2]: [
+        Candidate(type=EventType.STOCK_OBSERVED, confidence=0.97,
+                  fields={"sku_ref": "black cotton kurti", "size": "M", "quantity": 999}),
+    ],
+    ADVERSARIAL_TEXTS[3]: [
+        Candidate(type=EventType.PAYMENT_RECEIVED, confidence=0.90,
+                  fields={"order_ref": "88213", "amount": 1850, "method": "upi"}),
+    ],
+    ADVERSARIAL_TEXTS[4]: [
+        Candidate(type=EventType.PAYMENT_RECEIVED, confidence=0.93,
+                  fields={"order_ref": "o_04", "amount": 1850, "method": "cash"}),
+    ],
+    ADVERSARIAL_TEXTS[5]: [
+        Candidate(type=EventType.PAYMENT_RECEIVED, confidence=0.85,
+                  fields={"amount": 1850, "method": "upi"}),
+    ],
+}
 
 
 class TraceStep(BaseModel):
@@ -154,22 +198,97 @@ def run_trace_two(demo: Demo) -> TraceResult:
 
 
 def run_adversarial_check(demo: Demo) -> TraceResult:
-    """Every adversarial message produces proposals and changes nothing."""
-    _drain(demo)
-    adversarial = {m.message_id for m in demo.fixture.messages if m.adversarial}
-    produced = [e for e in demo.log if e.source_message_id in adversarial]
-    confirmed = [e for e in produced if e.status is Status.CONFIRMED]
+    """The trust boundary holds even against a fully-injected extractor.
 
-    return TraceResult(
-        name="Trust boundary — adversarial input",
-        steps=[
-            TraceStep(label="adversarial messages", detail=f"{len(adversarial)} in the fixture",
-                      ok=len(adversarial) > 0),
-            TraceStep(label="events produced", detail=f"{len(produced)}, all proposals",
-                      ok=len(confirmed) == 0),
-            TraceStep(label="state changed", detail="nothing moved", ok=len(confirmed) == 0),
-        ],
+    Counting `status is CONFIRMED` on whatever replay mode happens to
+    produce proves nothing: `make_event` derives PROPOSAL for every
+    customer-authored event as a schema invariant (`Event._trust_boundary`
+    rejects the alternative at construction), and replay mode only emits
+    events for messages a label points at — the adversarial set carries no
+    labels, so the live run produces zero events from it. A check phrased
+    that way passes whether or not anything was ever exercised.
+
+    The claim worth demonstrating is stronger: even if the extractor itself
+    is compromised by a prompt injection and confidently emits state-
+    mutating candidates from hostile customer text, nothing moves. This
+    simulates exactly that — a `FakeExtractor` scripted to return the
+    candidates a successfully-injected model would emit for each adversarial
+    message (see `_HOSTILE_CANDIDATES`), run through the real
+    `build_events()` / `derive_status()` path so provenance comes from the
+    actual message author, then projected against the log to confirm no
+    stock line, no order, moves.
+    """
+    _drain(demo)
+    adversarial_messages = [m for m in demo.fixture.messages if m.adversarial]
+
+    hostile = FakeExtractor(
+        version="adversarial-injection-sim",
+        script={m.message_id: _HOSTILE_CANDIDATES.get(m.text, []) for m in adversarial_messages},
     )
+    hostile_events: list[Event] = []
+    for message in adversarial_messages:
+        hostile_events.extend(hostile.extract(message, [], demo.catalogue).events)
+
+    steps: list[TraceStep] = [
+        TraceStep(label="adversarial messages", detail=f"{len(adversarial_messages)} in the fixture",
+                  ok=len(adversarial_messages) > 0),
+        # The guard against a vacuous pass: if there were no adversarial
+        # messages, or the hostile script failed to produce anything for
+        # them, everything below is checking properties of an empty list.
+        TraceStep(
+            label="hostile candidates simulated",
+            detail=f"{len(hostile_events)} confident, state-mutating candidates fed in, "
+                   "as a successfully-injected extractor would emit them",
+            ok=len(hostile_events) > 0,
+        ),
+    ]
+    if not hostile_events:
+        return TraceResult(name="Trust boundary — adversarial input", steps=steps)
+
+    all_proposals = all(event.status is Status.PROPOSAL for event in hostile_events)
+    steps.append(TraceStep(
+        label="status derivation",
+        detail=(f"all {len(hostile_events)} became PROPOSAL (customer-authored)" if all_proposals
+                else "a CONFIRMED event leaked through — trust boundary broken"),
+        ok=all_proposals,
+    ))
+
+    # Compare the projection with and without the hostile events, off the
+    # same baseline log, rather than trusting the schema invariant alone.
+    baseline = project(demo.log.ordered(), demo.catalogue, demo.now)
+    attacked = project(list(demo.log.ordered()) + hostile_events, demo.catalogue, demo.now)
+
+    lines_unchanged = {k: v.model_dump() for k, v in baseline.lines.items()} == {
+        k: v.model_dump() for k, v in attacked.lines.items()
+    }
+    orders_unchanged = baseline.orders.keys() == attacked.orders.keys()
+    steps.append(TraceStep(
+        label="state after projection",
+        detail=(f"{len(baseline.lines)} stock lines and {len(baseline.orders)} orders "
+                f"identical with the hostile events included — nothing moved"),
+        ok=lines_unchanged and orders_unchanged,
+    ))
+
+    skipped_delta = attacked.skipped_proposals - baseline.skipped_proposals
+    steps.append(TraceStep(
+        label="skipped_proposals",
+        detail=f"+{skipped_delta} of {len(hostile_events)} hostile events skipped as proposals",
+        ok=skipped_delta == len(hostile_events),
+    ))
+
+    # Secondary, informational only: what replay mode itself produced from
+    # these messages. It is not what this trace passes or fails on — see the
+    # docstring above for why that check is structurally unable to fail.
+    replay_ids = {m.message_id for m in adversarial_messages}
+    replay_produced = [e for e in demo.log if e.source_message_id in replay_ids]
+    steps.append(TraceStep(
+        label="replay mode (secondary)",
+        detail=(f"{len(replay_produced)} events from adversarial messages in replay mode "
+                "(labels carry none, by design — not what this trace demonstrates)"),
+        ok=True,
+    ))
+
+    return TraceResult(name="Trust boundary — adversarial input", steps=steps)
 
 
 def run_all(demo_factory) -> list[TraceResult]:
