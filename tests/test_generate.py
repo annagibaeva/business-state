@@ -68,3 +68,43 @@ def test_sorting_by_sent_at_recovers_the_true_order():
 def test_jitter_preserves_every_message():
     fixture, _ = generate(seed=7)
     assert len({m.message_id for m in fixture.messages}) == len(fixture.messages)
+
+
+def test_every_label_bearing_message_survives_with_recoverable_text():
+    """The image_only noise pattern must never land on a labelled message.
+
+    V0 has no vision, so an image-only message can never produce an event. If
+    `image_only` is ever allowed to touch a message that is a label's sole (or
+    one of its) source(s), the text is replaced with "", "up-arrow" or "ye
+    wala" and the label becomes unachievable by any extractor -- a silent,
+    fixture-wide inflation of false negatives that no other test catches. This
+    must keep failing loudly if that protection is ever removed.
+    """
+    fixture, labels = generate(seed=7)
+    by_id = {m.message_id: m for m in fixture.messages}
+    bearing_ids = {mid for event in labels.events for mid in event.source_message_ids}
+    assert bearing_ids, "no label-bearing messages found -- test is vacuous"
+
+    for message_id in bearing_ids:
+        message = by_id[message_id]
+        assert message.text != "", (
+            f"{message_id} carries a label but its text was emptied by noise "
+            "-- the image_only pattern must skip label-bearing messages"
+        )
+        assert message.media != "image", (
+            f"{message_id} carries a label but was turned into an image-only "
+            "message -- V0 has no vision, so this label is now unachievable"
+        )
+
+
+def test_image_only_pattern_still_appears_in_the_corpus():
+    """Protecting labelled messages must redirect the pattern, not delete it.
+
+    Image-only messages are a genuine part of the mess taxonomy (a payment
+    screenshot with no caption). Excluding labelled messages from the pattern
+    should still leave it landing on the ~95% of the corpus that carries no
+    label.
+    """
+    fixture, _ = generate(seed=7)
+    image_only = [m for m in fixture.messages if m.media == "image"]
+    assert image_only, "image_only pattern was eliminated, not redirected"

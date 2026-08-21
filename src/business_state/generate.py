@@ -52,7 +52,8 @@ def generate(seed: int, ratio: float = 0.05) -> tuple[Fixture, Labels]:
     truth = build_truth(seed)
     rendered, labels = render_truth(truth, rng, start_index=0)
     padded = pad_to_ratio(rendered, labels, rng, ratio=ratio, start_index=len(rendered))
-    noisy = corrupt_corpus(padded, random.Random(seed + 1))
+    protected_ids = {mid for event in labels for mid in event.source_message_ids}
+    noisy = corrupt_corpus(padded, random.Random(seed + 1), protected_ids=protected_ids)
     adversarial = build_adversarial(
         random.Random(seed + 2), start_index=len(noisy) + 10_000,
         at=WINDOW_END - timedelta(hours=6),

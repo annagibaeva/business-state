@@ -45,7 +45,19 @@ def _apply_staff_register(text: str, rng: random.Random) -> str:
     return f"{rng.choice(STAFF_HEDGES)} {text}"
 
 
-def _corrupt_one(message: Message, rng: random.Random) -> Message:
+def _corrupt_one(message: Message, rng: random.Random, protected: bool = False) -> Message:
+    """Apply the noise pipeline to one message.
+
+    `protected` is True when this message id is the sole (or one of the)
+    source(s) of a ground-truth label. V0 has no vision, so an image-only
+    message can never produce an event — which means `image_only` must never
+    be applied to a protected message: doing so would erase the only evidence
+    for a label that the scorer still expects to be recoverable, silently
+    inflating false negatives. Every other transform preserves meaning (typos,
+    case/punctuation, voice-note wrapping, a vaguer referent, a trailing
+    filler, or a staff-voice prefix that never touches digits), so they still
+    apply to protected messages exactly as to any other.
+    """
     text = message.text
     media = message.media
 
@@ -67,7 +79,7 @@ def _corrupt_one(message: Message, rng: random.Random) -> Message:
                 text = text.replace(correct, rng.choice(MISSING_REFERENT), 1)
                 break
 
-    if rng.random() < PATTERN_RATES["image_only"]:
+    if not protected and rng.random() < PATTERN_RATES["image_only"]:
         text = rng.choice(["", "👆", "ye wala"])
         media = "image"
 
@@ -77,8 +89,14 @@ def _corrupt_one(message: Message, rng: random.Random) -> Message:
     return message.model_copy(update={"text": text, "media": media})
 
 
-def corrupt_corpus(messages: list[Message], rng: random.Random) -> list[Message]:
-    out = [_corrupt_one(message, rng) for message in messages]
+def corrupt_corpus(
+    messages: list[Message], rng: random.Random, protected_ids: set[str] | None = None
+) -> list[Message]:
+    protected_ids = protected_ids or set()
+    out = [
+        _corrupt_one(message, rng, protected=message.message_id in protected_ids)
+        for message in messages
+    ]
 
     # Multi-intent merge: fold a neighbouring customer message into its
     # predecessor so one message carries two asks.
