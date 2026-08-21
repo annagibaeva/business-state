@@ -58,6 +58,14 @@ def _resolved_sku_id(event: Event, catalogue: Catalogue) -> str | None:
     Not every payload has a `sku_ref` (reservation payloads carry `sku_id`
     directly; `payment_received` has neither), so this never assumes the
     field exists.
+
+    The fallback resolve() can itself be ambiguous (a non-empty
+    `alternatives` list — e.g. "black kurti" landing on SKU_014 at 0.76 with
+    SKU_019 as an alternative). Guessing the top candidate anyway would
+    silently mutate the wrong stock line, which is worse than refusing. This
+    check applies only to our own fallback call: a resolution the event
+    already carries came from the extractor, which has already made that
+    judgment call, and second-guessing it here would double-penalise it.
     """
     sku_id = event.resolution.sku_id if event.resolution else None
     if sku_id is not None:
@@ -66,7 +74,10 @@ def _resolved_sku_id(event: Event, catalogue: Catalogue) -> str | None:
     if sku_ref is None:
         return None
     variant = getattr(event.payload, "variant", None)
-    return catalogue.resolve(sku_ref, variant).sku_id
+    fallback = catalogue.resolve(sku_ref, variant)
+    if fallback.alternatives:
+        return None
+    return fallback.sku_id
 
 
 def _key_for(event: Event, variant: Variant | None, catalogue: Catalogue) -> str | None:
@@ -89,7 +100,33 @@ def _link_payment(state: State, customer_ref: str | None) -> OrderRecord | None:
     ]
     if not candidates:
         return None
+    if customer_ref is None and len(candidates) > 1:
+        # No customer_ref to disambiguate and more than one unpaid order in
+        # flight: max() on a placed_at tie would fall back to insertion
+        # order and silently attribute the payment to an arbitrary
+        # customer. Refuse rather than guess — a single unpaid order is
+        # still unambiguous and safe to link.
+        return None
     return max(candidates, key=lambda order: order.placed_at)
+
+
+def _apply_payment(state: State, order: OrderRecord) -> None:
+    """Mark `order` paid and decrement its stock line — but only if that
+    line still exists. Marking an order paid while failing to decrement
+    stock is the specific inconsistency this guards against: it must not be
+    possible for `paid=True` to exist without a matching decrement having
+    happened. With `ORDER_PLACED` now refusing to create an order for a
+    line that doesn't exist, this branch should be unreachable in practice —
+    it is kept as a backstop, the same posture as the provenance guard
+    above, and is not meant to depend on that upstream invariant holding.
+    """
+    order_key = line_key(order.sku_id, order.variant_key)
+    if order_key not in state.lines:
+        state.orphan_payments += 1
+        return
+    order.paid = True
+    state.lines[order_key].on_hand -= order.quantity
+    _record_mutation(state, order_key)
 
 
 def project(
@@ -143,12 +180,19 @@ def project(
             _record_mutation(state, key)
 
         elif event.type is EventType.ORDER_PLACED:
+            if key is None or key not in state.lines:
+                # A phantom order is worse than a missing one: creating it
+                # anyway would let a later payment mark it paid without ever
+                # being able to decrement a real stock line — the exact
+                # oversell this projection exists to prevent.
+                state.unresolved += 1
+                continue
             order_counter += 1
             order_ref = payload.order_ref or f"o_{order_counter:02d}"
             state.orders[order_ref] = OrderRecord(
                 order_ref=order_ref,
-                sku_id=_resolved_sku_id(event, catalogue),
-                variant_key=variant.key() if variant else "-",
+                sku_id=state.lines[key].sku_id,
+                variant_key=state.lines[key].variant_key,
                 quantity=payload.quantity,
                 unit_price=payload.unit_price,
                 customer_ref=payload.customer_ref,
@@ -164,11 +208,7 @@ def project(
             if order is None or order.sku_id is None:
                 state.orphan_payments += 1
                 continue
-            order.paid = True
-            order_key = line_key(order.sku_id, order.variant_key)
-            if order_key in state.lines:
-                state.lines[order_key].on_hand -= order.quantity
-                _record_mutation(state, order_key)
+            _apply_payment(state, order)
 
         elif event.type is EventType.ORDER_CANCELLED:
             order = state.orders.get(payload.order_ref) if payload.order_ref else None

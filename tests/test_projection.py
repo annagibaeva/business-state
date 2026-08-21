@@ -1,7 +1,7 @@
 from business_state.catalogue import CATALOGUE, line_key
 from business_state.clock import ist
 from business_state.log import EventLog
-from business_state.projection import opening_state, project
+from business_state.projection import _apply_payment, opening_state, project
 from business_state.schema import (
     EventType,
     OrderPlacedPayload,
@@ -13,6 +13,7 @@ from business_state.schema import (
     Variant,
     make_event,
 )
+from business_state.state import OrderRecord
 
 M = Variant(colour="black", size="M")
 KEY = line_key("SKU_014", "M")
@@ -129,3 +130,73 @@ def test_customer_provenance_is_refused_even_if_status_were_confirmed():
     state = project([event], CATALOGUE)
     assert state.lines[KEY].on_hand == 5
     assert state.skipped_proposals == 1
+
+
+def test_order_for_nonexistent_variant_creates_no_order_record():
+    """SKU_014 only has S/M/L. An order for a size the catalogue does not
+    carry must not become a phantom OrderRecord — that would let a later
+    payment mark it paid without ever decrementing a real stock line, which
+    is exactly the oversell this projection exists to prevent."""
+    event = _event(1, EventType.ORDER_PLACED,
+        OrderPlacedPayload(sku_ref="black cotton kurti", variant=Variant(colour="black", size="XL"),
+                           quantity=1, unit_price=1850, customer_ref="+91...42"),
+        Provenance.SELLER, 19)
+    state = project([event], CATALOGUE)
+    assert state.orders == {}
+    assert state.unresolved == 1
+
+
+def test_payment_against_unresolvable_line_is_orphaned_not_paid():
+    """Direct unit test of the `_apply_payment` backstop: with `ORDER_PLACED`
+    now refusing to create an order for a missing line, this branch is
+    unreachable through `project()`'s public event-driven path — the same
+    reason schema.py's frozen-model bypass needed `object.__setattr__` to
+    reach. Building the OrderRecord by hand and calling `_apply_payment`
+    directly is the honest way to prove the guard itself works, rather than
+    asserting on a scenario the rest of the fix has made impossible to
+    reach."""
+    state = project([], CATALOGUE)
+    order = OrderRecord(
+        order_ref="o_bad",
+        sku_id="SKU_014",
+        variant_key="XL",  # not a real SKU_014 variant
+        quantity=1,
+        unit_price=1850,
+        customer_ref="+91...42",
+        placed_at=ist(2026, 8, 14, 19),
+    )
+    _apply_payment(state, order)
+    assert state.orphan_payments == 1
+    assert order.paid is False
+    assert state.lines[KEY].on_hand == 5
+
+
+def test_ambiguous_fallback_reference_moves_no_stock():
+    """"black kurti" fuzzy-matches SKU_014 at 0.76 with SKU_019 reported as
+    an alternative — genuinely ambiguous. The fallback must refuse rather
+    than silently mutate SKU_014's line on a guess."""
+    event = _event(1, EventType.STOCK_OBSERVED,
+        StockObservedPayload(sku_ref="black kurti", variant=M, quantity=3),
+        Provenance.SELLER, 9)
+    state = project([event], CATALOGUE)
+    assert state.lines[KEY].on_hand == 5
+    assert state.unresolved == 1
+
+
+def test_ambiguous_customer_ref_payment_is_refused_not_guessed():
+    """Two different customers each have an unpaid order. A payment with no
+    order_ref and no customer_ref cannot be safely attributed to either —
+    max() on a placed_at tie would otherwise pick one arbitrarily."""
+    order_a = _order(1, Provenance.SELLER, hour=19)
+    order_b = _event(2, EventType.ORDER_PLACED,
+        OrderPlacedPayload(sku_ref="black cotton kurti", variant=M, quantity=1,
+                           unit_price=1850, customer_ref="+91...99"),
+        Provenance.SELLER, 19)
+    payment = _event(3, EventType.PAYMENT_RECEIVED,
+        PaymentReceivedPayload(amount=1850, method="upi", customer_ref=None),
+        Provenance.SYSTEM, 20)
+
+    state = project([order_a, order_b, payment], CATALOGUE)
+
+    assert state.orphan_payments == 1
+    assert all(not order.paid for order in state.orders.values())
