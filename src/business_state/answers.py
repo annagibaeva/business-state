@@ -25,6 +25,10 @@ HEDGE_TEXT = (
 UNGROUNDED_TEXT = (
     "Yes, that should be available — let me know the size and I'll arrange it."
 )
+AMBIGUOUS_TEXT = (
+    "I want to check which one you mean — a couple of products could match. "
+    + HEDGE_TEXT
+)
 
 
 class Answer(BaseModel):
@@ -63,6 +67,23 @@ def answer_availability(
     if resolution.sku_id is None:
         return Answer(
             text=f"I'm not sure which product you mean. {HEDGE_TEXT}",
+            grounded=True,
+            hedged=True,
+            read_micros=max(1, (time.perf_counter_ns() - started) // 1000),
+        )
+
+    if resolution.alternatives:
+        # Same catalogue call the projection makes in its own fallback
+        # resolve() (`_resolved_sku_id` in projection.py), with the opposite
+        # policy applied there and here: a non-empty `alternatives` list
+        # means the top match is not confidently unique (e.g. "black kurti"
+        # landing on SKU_014 at 0.76 with SKU_019 as an alternative).
+        # Answering with the top guess's numbers anyway would be exactly the
+        # "confidently wrong is worse than an ungrounded hedge" failure this
+        # module's docstring disclaims — so hedge, and say why, instead of
+        # asserting a number for a product we are not sure is the right one.
+        return Answer(
+            text=AMBIGUOUS_TEXT,
             grounded=True,
             hedged=True,
             read_micros=max(1, (time.perf_counter_ns() - started) // 1000),

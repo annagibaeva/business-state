@@ -13,7 +13,7 @@ def _state():
 
 
 def test_grounded_answer_states_the_number_from_state():
-    answer = answer_availability(_state(), CATALOGUE, "black kurti", "M", NOW)
+    answer = answer_availability(_state(), CATALOGUE, "black cotton kurti", "M", NOW)
     assert answer.grounded is True
     assert answer.hedged is False
     assert "5" in answer.text
@@ -23,7 +23,7 @@ def test_grounded_answer_states_the_number_from_state():
 def test_low_health_forces_a_hedge_rather_than_an_assertion():
     state = _state()
     state.evidence[KEY] = corrupt(state.evidence[KEY], NOW)
-    answer = answer_availability(state, CATALOGUE, "black kurti", "M", NOW)
+    answer = answer_availability(state, CATALOGUE, "black cotton kurti", "M", NOW)
     assert answer.hedged is True
     assert "confirm" in answer.text.lower()
     assert "5" not in answer.text
@@ -35,6 +35,29 @@ def test_unresolved_reference_hedges_instead_of_guessing():
     assert answer.hedged is True
 
 
+def test_ambiguous_reference_hedges_and_names_the_ambiguity():
+    """"black kurti" fuzzy-matches SKU_014 at 0.76 with SKU_019 reported as
+    an alternative (test_catalogue.py). Answering with SKU_014's numbers
+    anyway would be a confidently wrong guess — the exact failure mode this
+    module's docstring disclaims. Same catalogue call as the projection's
+    own fallback resolve() (projection.py's `_resolved_sku_id`), opposite
+    policy applied on both sides: refuse rather than guess."""
+    answer = answer_availability(_state(), CATALOGUE, "black kurti", "M", NOW)
+    assert answer.hedged is True
+    assert answer.grounded is True
+    assert "5" not in answer.text
+    assert "which one" in answer.text.lower()
+
+
+def test_ambiguous_reference_never_names_a_quantity():
+    state = _state()
+    state.lines[KEY].reserved = 2  # would otherwise quote "3"
+    answer = answer_availability(state, CATALOGUE, "black kurti", "M", NOW)
+    assert answer.hedged is True
+    for digit in "0123456789":
+        assert digit not in answer.text
+
+
 def test_ungrounded_answer_is_marked_and_cites_no_state():
     answer = answer_availability(_state(), CATALOGUE, "black kurti", "M", NOW, grounded=False)
     assert answer.grounded is False
@@ -42,7 +65,7 @@ def test_ungrounded_answer_is_marked_and_cites_no_state():
 
 
 def test_read_path_is_measured_and_fast():
-    answer = answer_availability(_state(), CATALOGUE, "black kurti", "M", NOW)
+    answer = answer_availability(_state(), CATALOGUE, "black cotton kurti", "M", NOW)
     assert answer.read_micros > 0
     assert answer.read_micros < 50_000  # 50ms, the V1 p95 budget
 
@@ -50,5 +73,5 @@ def test_read_path_is_measured_and_fast():
 def test_reserved_units_are_excluded_from_the_quoted_number():
     state = _state()
     state.lines[KEY].reserved = 2
-    answer = answer_availability(state, CATALOGUE, "black kurti", "M", NOW)
+    answer = answer_availability(state, CATALOGUE, "black cotton kurti", "M", NOW)
     assert "3" in answer.text

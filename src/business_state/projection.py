@@ -124,7 +124,18 @@ def _apply_payment(state: State, order: OrderRecord) -> None:
     held a claim on `available` alongside `on_hand`; once paid, `on_hand`
     itself has dropped by the same quantity, so continuing to count it under
     `committed` too would double-charge the same unit against availability.
+
+    An already-paid order must not decrement again. `_link_payment` (the
+    no-`order_ref` path) already filters `not order.paid` out of its
+    candidates, but a payment that names its `order_ref` explicitly reaches
+    here directly, bypassing that filter — so the check has to live here,
+    not just upstream, or a second payment on the same order (an advance
+    then the balance; a duplicate extraction) decrements stock a second
+    time for units that were never ordered again.
     """
+    if order.paid:
+        state.orphan_payments += 1
+        return
     order_key = line_key(order.sku_id, order.variant_key)
     if order_key not in state.lines:
         state.orphan_payments += 1

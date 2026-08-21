@@ -246,6 +246,21 @@ def create_app(demo: Demo) -> FastAPI:
         resolution = demo.catalogue.resolve(body.sku_ref)
         if resolution.sku_id is None:
             return {"ok": False, "reason": "could not resolve that product"}
+        if resolution.alternatives:
+            # Same policy as answer_availability's ambiguity hedge: a
+            # non-empty `alternatives` list means the top match is not
+            # confidently unique. Holding a unit against the wrong stock
+            # line is worse than declining — this is a distinct failure
+            # mode from "unavailable" (stock check) and "untrustworthy"
+            # (health check) below, so it gets its own reason string rather
+            # than falling through to either.
+            return {
+                "ok": False,
+                "reason": (
+                    f"ambiguous product reference: could be {resolution.sku_id} "
+                    f"or {', '.join(resolution.alternatives)} — refusing to guess"
+                ),
+            }
         try:
             reservation, event = demo.book.create(
                 demo.state, resolution.sku_id, body.variant_key,

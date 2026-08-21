@@ -225,6 +225,54 @@ def test_paying_an_order_does_not_double_decrement_committed():
     assert state.lines[KEY].available == 4
 
 
+def test_payment_with_explicit_order_ref_decrements_once():
+    order = _order(1, Provenance.SELLER)
+    payment = _event(2, EventType.PAYMENT_RECEIVED,
+        PaymentReceivedPayload(order_ref="o_01", amount=1850, method="upi",
+                               customer_ref="+91...42"),
+        Provenance.SYSTEM, 20)
+    state = project([order, payment], CATALOGUE)
+    assert state.lines[KEY].on_hand == 4
+    assert next(iter(state.orders.values())).paid is True
+    assert state.orphan_payments == 0
+
+
+def test_second_payment_on_the_same_order_ref_does_not_decrement_again():
+    """The critical-severity fix: an advance then the balance ('500
+    advance', 'baaki de diya'), or any extractor emitting two payment
+    events for one order, must not decrement stock twice for a single
+    order's quantity. `_link_payment` (the no-order_ref path) already
+    filters `not order.paid`; the explicit-order_ref path bypassed it."""
+    order = _order(1, Provenance.SELLER, qty=2)
+    payment_a = _event(2, EventType.PAYMENT_RECEIVED,
+        PaymentReceivedPayload(order_ref="o_01", amount=500, method="upi",
+                               customer_ref="+91...42"),
+        Provenance.SYSTEM, 20)
+    payment_b = _event(3, EventType.PAYMENT_RECEIVED,
+        PaymentReceivedPayload(order_ref="o_01", amount=1350, method="upi",
+                               customer_ref="+91...42"),
+        Provenance.SYSTEM, 21)
+    state = project([order, payment_a, payment_b], CATALOGUE)
+    assert state.lines[KEY].on_hand == 3  # decremented once, for qty=2, not twice
+    assert state.orphan_payments == 1
+    assert next(iter(state.orders.values())).paid is True
+
+
+def test_on_hand_never_goes_negative_from_repeated_payments_on_one_order():
+    order = _order(1, Provenance.SELLER, qty=2)
+    payments = [
+        _event(n, EventType.PAYMENT_RECEIVED,
+            PaymentReceivedPayload(order_ref="o_01", amount=925, method="upi",
+                                   customer_ref="+91...42"),
+            Provenance.SYSTEM, 19 + (n - 2))
+        for n in range(2, 6)
+    ]
+    state = project([order, *payments], CATALOGUE)
+    assert state.lines[KEY].on_hand == 3
+    assert state.lines[KEY].on_hand >= 0
+    assert state.orphan_payments == 3
+
+
 def test_cancelling_an_unpaid_order_restores_availability():
     order = _order(1, Provenance.SELLER)
     cancel = _event(2, EventType.ORDER_CANCELLED,

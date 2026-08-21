@@ -91,7 +91,11 @@
 </main>
 
 <script>
-const SKU = "black kurti", SIZE = "M";
+// SKU_014's exact catalogue name (confidence 1.0, no alternatives). The
+// fuzzy phrasing "black kurti" resolves ambiguously against SKU_019 and
+// now correctly makes Ask hedge and Reserve refuse rather than guess —
+// see answers.py / api.py's /reserve.
+const SKU = "black cotton kurti", SIZE = "M";
 let reservationId = null, expiresAt = null;
 
 const post = (url, body) =>

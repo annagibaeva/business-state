@@ -30,7 +30,14 @@ from business_state.schema import (
     make_event,
 )
 
-SKU, SIZE = "black kurti", "M"
+#: SKU_014's exact catalogue name — resolves at confidence 1.0 with no
+#: alternatives. "black kurti" (the fuzzy customer phrasing) deliberately
+#: resolves ambiguously against SKU_019 (see catalogue.py's module
+#: docstring) and now correctly makes `answer_availability`/`/reserve`
+#: hedge/refuse rather than guess; these traces demonstrate the *confident*
+#: grounded-read and hard-constraint-reservation paths, so they need an
+#: unambiguous reference, not the fuzzy one.
+SKU, SIZE = "black cotton kurti", "M"
 KEY = line_key("SKU_014", "M")
 
 #: What a *successfully-injected* extractor would emit for each hand-written
@@ -167,10 +174,16 @@ def run_trace_one(demo: Demo) -> TraceResult:
                            detail=f"on_hand {before} -> {after}, hold released",
                            ok=after == before - 1 and demo.state.lines[KEY].reserved == 0))
 
+    # `demo.reproject()` mutates `demo.state` in place and returns that same
+    # object (see api.py's `Demo.reproject`), so comparing its result against
+    # `demo.state` afterwards compares an object to itself — tautologically
+    # true no matter what reprojection produces. The snapshot must be taken
+    # *before* reprojecting, exactly as `/rebuild` in api.py already does.
+    before_rebuild = demo.state.model_dump_json()
     rebuilt = demo.reproject().model_dump_json()
     steps.append(TraceStep(label="rebuild from log",
                            detail=f"{len(demo.log)} events replayed, state identical",
-                           ok=rebuilt == demo.state.model_dump_json()))
+                           ok=rebuilt == before_rebuild))
     return TraceResult(name="Trace 1 — a sale completes", steps=steps)
 
 

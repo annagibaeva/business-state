@@ -3,8 +3,8 @@
 Two rules make this more than a countdown:
 
 1. The availability check is a hard constraint evaluated here, against
-   `on_hand - reserved`. It is not an optimistic check that a later write
-   might lose.
+   `on_hand - reserved - committed` (`StockLine.available`, state.py). It is
+   not an optimistic check that a later write might lose.
 2. A reservation is refused outright when the line's state health is below
    threshold. That is the pessimistic policy — we decline to commit when we
    are not sure, and accept the lost conversion to earn calibration data.

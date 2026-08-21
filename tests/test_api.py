@@ -34,15 +34,32 @@ def test_state_starts_at_opening_stock(client):
 
 
 def test_ask_returns_a_grounded_answer_with_a_read_time(client):
-    body = client.post("/ask", json={"sku_ref": "black kurti", "variant_key": "M"}).json()
+    body = client.post("/ask", json={"sku_ref": "black cotton kurti", "variant_key": "M"}).json()
     assert body["grounded"] is True
     assert body["hedged"] is False
     assert body["read_micros"] > 0
 
 
+def test_ask_hedges_on_an_ambiguous_reference(client):
+    """"black kurti" fuzzy-matches SKU_014 with SKU_019 as an alternative
+    (test_catalogue.py); answering with SKU_014's numbers anyway would be a
+    confidently wrong guess. See answers.py's alternatives check."""
+    body = client.post("/ask", json={"sku_ref": "black kurti", "variant_key": "M"}).json()
+    assert body["hedged"] is True
+    assert body["grounded"] is True
+
+
+def test_reserve_refuses_an_ambiguous_reference(client):
+    refused = client.post("/reserve", json={
+        "sku_ref": "black kurti", "variant_key": "M",
+        "quantity": 1, "customer_ref": "+919000000042"}).json()
+    assert refused["ok"] is False
+    assert "ambiguous" in refused["reason"]
+
+
 def test_reserve_then_pay_decrements_on_hand(client):
     reserved = client.post("/reserve", json={
-        "sku_ref": "black kurti", "variant_key": "M",
+        "sku_ref": "black cotton kurti", "variant_key": "M",
         "quantity": 1, "customer_ref": "+919000000042"}).json()
     assert reserved["ok"] is True
     assert client.get("/api/state").json()["lines"][KEY]["reserved"] == 1
@@ -61,7 +78,7 @@ def test_scorecard_precision_is_unchanged_by_a_reserve_and_pay_cycle(client):
     scorecard must filter to real message-sourced events before scoring."""
     before = client.get("/scorecard").json()["report"]
     reserved = client.post("/reserve", json={
-        "sku_ref": "black kurti", "variant_key": "M",
+        "sku_ref": "black cotton kurti", "variant_key": "M",
         "quantity": 1, "customer_ref": "+919000000042"}).json()
     client.post("/pay", json={"reservation_id": reserved["reservation_id"]})
     after = client.get("/scorecard").json()["report"]
@@ -71,11 +88,11 @@ def test_scorecard_precision_is_unchanged_by_a_reserve_and_pay_cycle(client):
 def test_corrupt_makes_the_agent_hedge_and_refuse_to_reserve(client):
     client.post("/corrupt", json={"sku_id": "SKU_014", "variant_key": "M"})
 
-    answer = client.post("/ask", json={"sku_ref": "black kurti", "variant_key": "M"}).json()
+    answer = client.post("/ask", json={"sku_ref": "black cotton kurti", "variant_key": "M"}).json()
     assert answer["hedged"] is True
 
     refused = client.post("/reserve", json={
-        "sku_ref": "black kurti", "variant_key": "M",
+        "sku_ref": "black cotton kurti", "variant_key": "M",
         "quantity": 1, "customer_ref": "+919000000042"}).json()
     assert refused["ok"] is False
     assert "health" in refused["reason"]
@@ -83,7 +100,7 @@ def test_corrupt_makes_the_agent_hedge_and_refuse_to_reserve(client):
 
 def test_rebuild_from_log_reproduces_identical_state(client):
     client.post("/reserve", json={
-        "sku_ref": "black kurti", "variant_key": "M",
+        "sku_ref": "black cotton kurti", "variant_key": "M",
         "quantity": 1, "customer_ref": "+919000000042"})
     before = client.get("/api/state").json()
     body = client.post("/rebuild").json()
