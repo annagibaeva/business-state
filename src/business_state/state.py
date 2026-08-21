@@ -30,12 +30,18 @@ class StockLine(_Strict):
     variant_key: str
     on_hand: int
     reserved: int = 0
+    #: Units owed by orders that are confirmed, unpaid and uncancelled.
+    #: `reserved` and `committed` are two separate hard-constraint pools —
+    #: a UI hold and a seller-recorded order both draw against the same
+    #: `on_hand`, and both must be subtracted from `available` or the two
+    #: paths can independently approve the same last unit.
+    committed: int = 0
     list_price: int
     last_quoted_price: int | None = None
 
     @property
     def available(self) -> int:
-        return max(0, self.on_hand - self.reserved)
+        return max(0, self.on_hand - self.reserved - self.committed)
 
 
 class OrderRecord(_Strict):

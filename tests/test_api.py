@@ -54,6 +54,20 @@ def test_reserve_then_pay_decrements_on_hand(client):
     assert lines[KEY]["reserved"] == 0
 
 
+def test_scorecard_precision_is_unchanged_by_a_reserve_and_pay_cycle(client):
+    """`/pay` appends system events (sys_order_*, sys_pay_*) that were
+    never sourced from a fixture message. Scoring them against labels that
+    can never mention them would only manufacture false positives — the
+    scorecard must filter to real message-sourced events before scoring."""
+    before = client.get("/scorecard").json()["report"]
+    reserved = client.post("/reserve", json={
+        "sku_ref": "black kurti", "variant_key": "M",
+        "quantity": 1, "customer_ref": "+919000000042"}).json()
+    client.post("/pay", json={"reservation_id": reserved["reservation_id"]})
+    after = client.get("/scorecard").json()["report"]
+    assert before == after
+
+
 def test_corrupt_makes_the_agent_hedge_and_refuse_to_reserve(client):
     client.post("/corrupt", json={"sku_id": "SKU_014", "variant_key": "M"})
 

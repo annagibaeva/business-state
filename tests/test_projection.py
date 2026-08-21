@@ -1,9 +1,12 @@
+import pytest
+
 from business_state.catalogue import CATALOGUE, line_key
 from business_state.clock import ist
 from business_state.log import EventLog
 from business_state.projection import _apply_payment, opening_state, project
 from business_state.schema import (
     EventType,
+    OrderCancelledPayload,
     OrderPlacedPayload,
     PaymentReceivedPayload,
     Provenance,
@@ -200,3 +203,66 @@ def test_ambiguous_customer_ref_payment_is_refused_not_guessed():
 
     assert state.orphan_payments == 1
     assert all(not order.paid for order in state.orders.values())
+
+
+def test_confirmed_unpaid_order_reduces_available_but_not_on_hand():
+    """A seller-recorded order that hasn't been paid yet still owes the
+    units — `committed` is the hard-constraint pool that reflects that,
+    separate from `reserved` (which only a UI hold touches)."""
+    state = project([_order(1, Provenance.SELLER)], CATALOGUE)
+    assert state.lines[KEY].on_hand == 5
+    assert state.lines[KEY].committed == 1
+    assert state.lines[KEY].available == 4
+
+
+def test_paying_an_order_does_not_double_decrement_committed():
+    """Once paid, `on_hand` itself has dropped by the order's quantity, so
+    `committed` must be released — otherwise the same unit would be
+    subtracted from `available` twice."""
+    state = project([_order(1, Provenance.SELLER), _payment(2)], CATALOGUE)
+    assert state.lines[KEY].on_hand == 4
+    assert state.lines[KEY].committed == 0
+    assert state.lines[KEY].available == 4
+
+
+def test_cancelling_an_unpaid_order_restores_availability():
+    order = _order(1, Provenance.SELLER)
+    cancel = _event(2, EventType.ORDER_CANCELLED,
+        OrderCancelledPayload(order_ref="o_01"), Provenance.SELLER, 20)
+    state = project([order, cancel], CATALOGUE)
+    assert state.lines[KEY].on_hand == 5
+    assert state.lines[KEY].committed == 0
+    assert state.lines[KEY].available == 5
+
+
+def test_cancelling_a_paid_order_refunds_on_hand_without_touching_committed_again():
+    order = _order(1, Provenance.SELLER)
+    payment = _payment(2)
+    cancel = _event(3, EventType.ORDER_CANCELLED,
+        OrderCancelledPayload(order_ref="o_01"), Provenance.SELLER, 21)
+    state = project([order, payment, cancel], CATALOGUE)
+    assert state.lines[KEY].on_hand == 5  # decremented on payment, refunded on cancel
+    assert state.lines[KEY].committed == 0  # released on payment, not touched again
+    assert state.lines[KEY].available == 5
+
+
+def test_order_for_the_last_unit_blocks_a_reservation_for_that_same_unit():
+    """The original oversell this fix closes: a confirmed order for the
+    last unit must make a reservation for that unit impossible, not merely
+    unlikely — `available` is the single number both paths check against."""
+    from business_state.reservations import ReservationBook, ReservationRefused
+
+    observed = _event(1, EventType.STOCK_OBSERVED,
+        StockObservedPayload(sku_ref="black cotton kurti", variant=M, quantity=1),
+        Provenance.SELLER, 9)
+    order = _order(2, Provenance.SELLER, hour=10)
+    now = ist(2026, 8, 14, 19, 45)
+    state = project([observed, order], CATALOGUE, now)
+
+    assert state.lines[KEY].on_hand == 1
+    assert state.lines[KEY].committed == 1
+    assert state.lines[KEY].available == 0
+
+    book = ReservationBook()
+    with pytest.raises(ReservationRefused):
+        book.create(state, "SKU_014", "M", 1, "+91...99", now)

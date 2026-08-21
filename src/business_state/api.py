@@ -346,6 +346,18 @@ def create_app(demo: Demo) -> FastAPI:
 
     @app.get("/scorecard")
     def scorecard():
-        return JSONResponse({"report": score(demo.log.events(), demo.labels).render()})
+        # The scorecard measures extraction *from messages*. `/reserve` and
+        # `/pay` append system events (source_message_id "sys_...") that
+        # were never sourced from a fixture message at all — scoring them
+        # against labels that can never mention them would only ever
+        # manufacture false positives, degrading the on-screen precision
+        # every time someone completes a demo purchase. Filtering by
+        # provenance instead would be wrong: the payment rail is
+        # legitimately system-provenance *and* legitimately labelled
+        # (msg_0006 in the slice), so a provenance filter would silently
+        # drop a real labelled event.
+        message_ids = {message.message_id for message in demo.fixture.messages}
+        from_messages = [e for e in demo.log.events() if e.source_message_id in message_ids]
+        return JSONResponse({"report": score(from_messages, demo.labels).render()})
 
     return app

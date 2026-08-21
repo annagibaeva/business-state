@@ -119,6 +119,11 @@ def _apply_payment(state: State, order: OrderRecord) -> None:
     line that doesn't exist, this branch should be unreachable in practice —
     it is kept as a backstop, the same posture as the provenance guard
     above, and is not meant to depend on that upstream invariant holding.
+
+    `committed` is released here, not before: while the order was unpaid it
+    held a claim on `available` alongside `on_hand`; once paid, `on_hand`
+    itself has dropped by the same quantity, so continuing to count it under
+    `committed` too would double-charge the same unit against availability.
     """
     order_key = line_key(order.sku_id, order.variant_key)
     if order_key not in state.lines:
@@ -126,6 +131,7 @@ def _apply_payment(state: State, order: OrderRecord) -> None:
         return
     order.paid = True
     state.lines[order_key].on_hand -= order.quantity
+    state.lines[order_key].committed = max(0, state.lines[order_key].committed - order.quantity)
     _record_mutation(state, order_key)
 
 
@@ -198,6 +204,12 @@ def project(
                 customer_ref=payload.customer_ref,
                 placed_at=event.observed_at,
             )
+            # A confirmed order owes these units even before payment — the
+            # same hard-constraint pool a reservation draws from. Without
+            # this, an order and a reservation for the same last unit could
+            # both be approved, and both later paid/fulfilled, taking
+            # `on_hand` negative.
+            state.lines[key].committed += payload.quantity
 
         elif event.type is EventType.PAYMENT_RECEIVED:
             order = (
@@ -215,11 +227,22 @@ def project(
             if order is None or order.cancelled:
                 continue
             order.cancelled = True
-            if order.paid and order.sku_id:
+            if order.sku_id:
                 order_key = line_key(order.sku_id, order.variant_key)
                 if order_key in state.lines:
-                    state.lines[order_key].on_hand += order.quantity
-                    _record_mutation(state, order_key)
+                    if order.paid:
+                        # Already paid: on_hand was decremented and
+                        # committed already released at payment time
+                        # (_apply_payment). Cancelling now is a refund —
+                        # restock on_hand, not committed.
+                        state.lines[order_key].on_hand += order.quantity
+                        _record_mutation(state, order_key)
+                    else:
+                        # Never paid: the order no longer owes these units,
+                        # so release the committed claim on availability.
+                        state.lines[order_key].committed = max(
+                            0, state.lines[order_key].committed - order.quantity
+                        )
 
         elif event.type is EventType.PRICE_QUOTED:
             if key is None or key not in state.lines:
