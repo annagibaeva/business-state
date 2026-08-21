@@ -1,0 +1,203 @@
+"""log -> state. A pure reduce, with no I/O and no model in the loop.
+
+Only `confirmed` events are applied. Proposals are counted and ignored, which
+is what makes adversarial customer text harmless.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import datetime
+
+from business_state.catalogue import Catalogue, line_key
+from business_state.clock import IST
+from business_state.schema import Event, EventType, Provenance, Status, Variant
+from business_state.state import Evidence, OrderRecord, State, StockLine
+
+
+def _seed_lines(catalogue: Catalogue) -> dict[str, StockLine]:
+    """The opening `on_hand`/`list_price` for every catalogue line, with no
+    claim about what evidence backs it. Shared by `opening_state()` (which
+    treats the catalogue baseline as a trusted observation) and `project()`
+    (which does not — evidence must come from the log, not be assumed)."""
+    lines: dict[str, StockLine] = {}
+    for sku in catalogue.skus.values():
+        for variant_key, variant in sku.variants.items():
+            key = line_key(sku.sku_id, variant_key)
+            lines[key] = StockLine(
+                sku_id=sku.sku_id,
+                variant_key=variant_key,
+                on_hand=variant.opening_qty,
+                list_price=variant.price,
+            )
+    return lines
+
+
+def opening_state(catalogue: Catalogue, as_of: datetime) -> State:
+    lines = _seed_lines(catalogue)
+    evidence: dict[str, Evidence] = {
+        key: Evidence(
+            last_observed_at=as_of,
+            last_observed_qty=line.on_hand,
+            observation_count=1,
+            seller_confirmed=True,
+        )
+        for key, line in lines.items()
+    }
+    return State(lines=lines, evidence=evidence, as_of=as_of)
+
+
+def _resolved_sku_id(event: Event, catalogue: Catalogue) -> str | None:
+    """The sku_id for this event: the carried resolution if present, else a
+    fallback resolve() against the payload's sku_ref.
+
+    An event can reach the projection unresolved for legitimate reasons —
+    extraction can fail to resolve, and system-authored events legitimately
+    carry no resolution at all. Silently treating every such event as
+    unresolved (and thus dropped) would be a worse bug than not falling back.
+    Not every payload has a `sku_ref` (reservation payloads carry `sku_id`
+    directly; `payment_received` has neither), so this never assumes the
+    field exists.
+    """
+    sku_id = event.resolution.sku_id if event.resolution else None
+    if sku_id is not None:
+        return sku_id
+    sku_ref = getattr(event.payload, "sku_ref", None)
+    if sku_ref is None:
+        return None
+    variant = getattr(event.payload, "variant", None)
+    return catalogue.resolve(sku_ref, variant).sku_id
+
+
+def _key_for(event: Event, variant: Variant | None, catalogue: Catalogue) -> str | None:
+    sku_id = _resolved_sku_id(event, catalogue)
+    if sku_id is None:
+        return None
+    return line_key(sku_id, variant.key() if variant else "-")
+
+
+def _record_mutation(state: State, key: str) -> None:
+    state.evidence[key].mutations_since_observation += 1
+
+
+def _link_payment(state: State, customer_ref: str | None) -> OrderRecord | None:
+    candidates = [
+        order
+        for order in state.orders.values()
+        if not order.paid and not order.cancelled
+        and (customer_ref is None or order.customer_ref == customer_ref)
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda order: order.placed_at)
+
+
+def project(
+    events: Iterable[Event], catalogue: Catalogue, as_of: datetime | None = None
+) -> State:
+    ordered = sorted(events, key=lambda e: (e.observed_at, e.event_id))
+    start = as_of or (ordered[0].observed_at if ordered else datetime.min.replace(tzinfo=IST))
+    lines = _seed_lines(catalogue)
+    evidence = {key: Evidence() for key in lines}
+    state = State(lines=lines, evidence=evidence, as_of=start)
+    order_counter = 0
+
+    for event in ordered:
+        state.as_of = max(state.as_of, event.observed_at)
+
+        # Backstop: schema.Event already makes a confirmed customer-authored
+        # event impossible to construct. The projection is the last line of
+        # defence and must not depend on that invariant holding elsewhere.
+        if event.provenance is Provenance.CUSTOMER:
+            state.skipped_proposals += 1
+            continue
+
+        if event.status is not Status.CONFIRMED:
+            state.skipped_proposals += 1
+            continue
+
+        payload = event.payload
+        variant = getattr(payload, "variant", None)
+        key = _key_for(event, variant, catalogue)
+
+        if event.type in {EventType.RESERVATION_CREATED, EventType.RESERVATION_RELEASED}:
+            key = None  # reservation payloads carry sku_id directly
+
+        if event.type is EventType.STOCK_OBSERVED:
+            if key is None or key not in state.lines:
+                state.unresolved += 1
+                continue
+            state.lines[key].on_hand = payload.quantity
+            evidence = state.evidence[key]
+            evidence.last_observed_at = event.observed_at
+            evidence.last_observed_qty = payload.quantity
+            evidence.observation_count += 1
+            evidence.seller_confirmed = True
+            evidence.mutations_since_observation = 0
+
+        elif event.type is EventType.STOCK_RECEIVED:
+            if key is None or key not in state.lines:
+                state.unresolved += 1
+                continue
+            state.lines[key].on_hand += payload.quantity
+            _record_mutation(state, key)
+
+        elif event.type is EventType.ORDER_PLACED:
+            order_counter += 1
+            order_ref = payload.order_ref or f"o_{order_counter:02d}"
+            state.orders[order_ref] = OrderRecord(
+                order_ref=order_ref,
+                sku_id=_resolved_sku_id(event, catalogue),
+                variant_key=variant.key() if variant else "-",
+                quantity=payload.quantity,
+                unit_price=payload.unit_price,
+                customer_ref=payload.customer_ref,
+                placed_at=event.observed_at,
+            )
+
+        elif event.type is EventType.PAYMENT_RECEIVED:
+            order = (
+                state.orders.get(payload.order_ref)
+                if payload.order_ref
+                else _link_payment(state, payload.customer_ref)
+            )
+            if order is None or order.sku_id is None:
+                state.orphan_payments += 1
+                continue
+            order.paid = True
+            order_key = line_key(order.sku_id, order.variant_key)
+            if order_key in state.lines:
+                state.lines[order_key].on_hand -= order.quantity
+                _record_mutation(state, order_key)
+
+        elif event.type is EventType.ORDER_CANCELLED:
+            order = state.orders.get(payload.order_ref) if payload.order_ref else None
+            if order is None or order.cancelled:
+                continue
+            order.cancelled = True
+            if order.paid and order.sku_id:
+                order_key = line_key(order.sku_id, order.variant_key)
+                if order_key in state.lines:
+                    state.lines[order_key].on_hand += order.quantity
+                    _record_mutation(state, order_key)
+
+        elif event.type is EventType.PRICE_QUOTED:
+            if key is None or key not in state.lines:
+                state.unresolved += 1
+                continue
+            state.lines[key].last_quoted_price = payload.unit_price
+
+        elif event.type is EventType.RESERVATION_CREATED:
+            reservation_key = line_key(payload.sku_id, payload.variant.key())
+            if reservation_key in state.lines:
+                state.lines[reservation_key].reserved += payload.quantity
+
+        elif event.type is EventType.RESERVATION_RELEASED:
+            for candidate in state.lines.values():
+                if candidate.reserved > 0:
+                    candidate.reserved -= 1
+                    break
+
+        state.applied += 1
+
+    return state
