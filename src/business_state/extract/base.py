@@ -109,6 +109,13 @@ class ExtractionResult(BaseModel):
     raw: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    #: Per-model breakdown of the totals above, keyed by model id, valued
+    #: (input_tokens, output_tokens) for that model's own call(s). An
+    #: escalated message calls both the small and the large model, so this
+    #: can legitimately have two entries even though `model` names only the
+    #: final one. Empty when the caller (e.g. `FakeExtractor`) never made a
+    #: priced call at all.
+    tokens_by_model: dict[str, tuple[int, int]] = Field(default_factory=dict)
     #: True when the response could not be validated into `CandidateList`.
     #: Counted separately, because "returned nothing" and "returned junk" look
     #: identical downstream and only one of them is a bug.

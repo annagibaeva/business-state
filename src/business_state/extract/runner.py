@@ -13,7 +13,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from business_state.catalogue import Catalogue
 from business_state.extract.anthropic import LARGE_MODEL, PRICES, SMALL_MODEL
@@ -40,22 +40,54 @@ class RunStats(BaseModel):
     gated_output_tokens: int = 0
     model: str = SMALL_MODEL
 
+    #: Per-model breakdown of the totals above. `input_tokens`/`output_tokens`
+    #: stay as combined totals so nothing downstream that reads them breaks,
+    #: but `cost_usd` prices off these dicts whenever they are populated (that
+    #: is, whenever the stats came from `run_corpus`, where an escalated
+    #: message legitimately adds tokens to two different models' entries).
+    #: A `RunStats` built directly without these — as some tests do — falls
+    #: back to pricing the totals entirely at `model`, matching the old
+    #: single-bucket behaviour.
+    input_tokens_by_model: dict[str, int] = Field(default_factory=dict)
+    output_tokens_by_model: dict[str, int] = Field(default_factory=dict)
+    gated_input_tokens_by_model: dict[str, int] = Field(default_factory=dict)
+    gated_output_tokens_by_model: dict[str, int] = Field(default_factory=dict)
+
     @property
     def empty_share(self) -> float:
         return self.empty_messages / self.messages if self.messages else 0.0
 
-    def _cost(self, tokens_in: int, tokens_out: int) -> float:
-        price = PRICES.get(self.model, PRICES[SMALL_MODEL])
-        return tokens_in / 1e6 * price["input"] + tokens_out / 1e6 * price["output"]
+    def _cost(
+        self,
+        tokens_in_by_model: dict[str, int],
+        tokens_out_by_model: dict[str, int],
+        fallback_tokens_in: int,
+        fallback_tokens_out: int,
+    ) -> float:
+        if not tokens_in_by_model and not tokens_out_by_model:
+            price = PRICES.get(self.model, PRICES[SMALL_MODEL])
+            return fallback_tokens_in / 1e6 * price["input"] + fallback_tokens_out / 1e6 * price["output"]
+        total = 0.0
+        for model_name in set(tokens_in_by_model) | set(tokens_out_by_model):
+            price = PRICES.get(model_name, PRICES[SMALL_MODEL])
+            total += tokens_in_by_model.get(model_name, 0) / 1e6 * price["input"]
+            total += tokens_out_by_model.get(model_name, 0) / 1e6 * price["output"]
+        return total
 
     @property
     def cost_usd(self) -> float:
-        return self._cost(self.input_tokens, self.output_tokens)
+        return self._cost(
+            self.input_tokens_by_model, self.output_tokens_by_model,
+            self.input_tokens, self.output_tokens,
+        )
 
     @property
     def gated_cost_usd(self) -> float:
         """What a perfect gate would have cost — the PRD section 3 argument, measured."""
-        return self._cost(self.gated_input_tokens, self.gated_output_tokens)
+        return self._cost(
+            self.gated_input_tokens_by_model, self.gated_output_tokens_by_model,
+            self.gated_input_tokens, self.gated_output_tokens,
+        )
 
     def render(self) -> str:
         saved = self.cost_usd - self.gated_cost_usd
@@ -140,10 +172,26 @@ def run_corpus(
             stats.output_tokens += result.output_tokens
             stats.parse_failures += int(result.parse_failed)
             stats.escalated += int(result.model == LARGE_MODEL)
+
+            # `tokens_by_model` is empty for extractors that never made a
+            # priced call (e.g. FakeExtractor) — attribute the (zero) total
+            # to the reported model so the dicts stay consistent either way.
+            by_model = result.tokens_by_model or {result.model: (result.input_tokens, result.output_tokens)}
+            for model_name, (tin, tout) in by_model.items():
+                stats.input_tokens_by_model[model_name] = stats.input_tokens_by_model.get(model_name, 0) + tin
+                stats.output_tokens_by_model[model_name] = stats.output_tokens_by_model.get(model_name, 0) + tout
+
             if events:
                 # Tokens a perfect gate would still have had to spend.
                 stats.gated_input_tokens += result.input_tokens
                 stats.gated_output_tokens += result.output_tokens
+                for model_name, (tin, tout) in by_model.items():
+                    stats.gated_input_tokens_by_model[model_name] = (
+                        stats.gated_input_tokens_by_model.get(model_name, 0) + tin
+                    )
+                    stats.gated_output_tokens_by_model[model_name] = (
+                        stats.gated_output_tokens_by_model.get(model_name, 0) + tout
+                    )
         if not events:
             stats.empty_messages += 1
         log.extend(events)

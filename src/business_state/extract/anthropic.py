@@ -100,6 +100,7 @@ class AnthropicExtractor:
         model_used = self.model
 
         candidates, failed, tokens_in, tokens_out = self._call(prompt, model_used)
+        tokens_by_model: dict[str, tuple[int, int]] = {model_used: (tokens_in, tokens_out)}
 
         if (
             self.escalate_below is not None
@@ -111,6 +112,8 @@ class AnthropicExtractor:
             candidates = escalated
             tokens_in += more_in
             tokens_out += more_out
+            prior_in, prior_out = tokens_by_model.get(model_used, (0, 0))
+            tokens_by_model[model_used] = (prior_in + more_in, prior_out + more_out)
 
         events = build_events(message, candidates, catalogue, self.version, self._emitted)
         self._emitted += len(events)
@@ -121,5 +124,6 @@ class AnthropicExtractor:
             latency_ms=int((time.perf_counter() - started) * 1000),
             input_tokens=tokens_in,
             output_tokens=tokens_out,
+            tokens_by_model=tokens_by_model,
             parse_failed=failed,
         )

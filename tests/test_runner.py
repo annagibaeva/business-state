@@ -68,6 +68,45 @@ def test_cost_is_computed_from_tokens_and_price():
     assert abs(stats.cost_usd - expected) < 1e-9
 
 
+def test_escalated_tokens_cost_more_than_pricing_everything_at_haiku_rates():
+    """An escalated message calls both models, and each call's tokens belong
+    to that call's own price. Before this, `RunStats` priced every token at
+    `self.model` (which `run_corpus` never advances from the small model),
+    so an escalated run under-billed Opus tokens at Haiku rates.
+
+    `FakeExtractor` cannot escalate, so this constructs `RunStats` directly
+    with a per-model token split, the shape `run_corpus` now produces.
+    """
+    from business_state.extract.anthropic import LARGE_MODEL, PRICES, SMALL_MODEL
+    from business_state.extract.runner import RunStats
+
+    tokens_in, tokens_out = 1000, 1000
+
+    escalated = RunStats(
+        messages=1,
+        input_tokens=tokens_in * 2,
+        output_tokens=tokens_out * 2,
+        input_tokens_by_model={SMALL_MODEL: tokens_in, LARGE_MODEL: tokens_in},
+        output_tokens_by_model={SMALL_MODEL: tokens_out, LARGE_MODEL: tokens_out},
+    )
+    haiku_only = RunStats(
+        messages=1,
+        input_tokens=tokens_in * 2,
+        output_tokens=tokens_out * 2,
+        model=SMALL_MODEL,
+    )
+
+    assert escalated.cost_usd > haiku_only.cost_usd
+
+    expected = (
+        tokens_in / 1e6 * PRICES[SMALL_MODEL]["input"]
+        + tokens_out / 1e6 * PRICES[SMALL_MODEL]["output"]
+        + tokens_in / 1e6 * PRICES[LARGE_MODEL]["input"]
+        + tokens_out / 1e6 * PRICES[LARGE_MODEL]["output"]
+    )
+    assert abs(escalated.cost_usd - expected) < 1e-9
+
+
 def test_render_reports_both_costs_and_parse_failures():
     _, stats = run_corpus(_fixture(), _extractor(), CATALOGUE, workers=4)
     text = stats.render()
