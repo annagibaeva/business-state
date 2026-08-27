@@ -140,6 +140,14 @@ def _apply_payment(state: State, order: OrderRecord) -> None:
     if order_key not in state.lines:
         state.orphan_payments += 1
         return
+    if order.quantity > state.lines[order_key].on_hand:
+        # The line cannot supply what the order asks for — decrementing
+        # anyway would take `on_hand` negative, the exact oversell this
+        # projection exists to prevent. Refuse rather than guess at a
+        # partial fulfilment: leave the order unpaid and count it the same
+        # way as the other paths that could not apply a payment.
+        state.orphan_payments += 1
+        return
     order.paid = True
     state.lines[order_key].on_hand -= order.quantity
     state.lines[order_key].committed = max(0, state.lines[order_key].committed - order.quantity)

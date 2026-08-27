@@ -19,7 +19,9 @@ def client():
         catalogue=CATALOGUE,
         now=ist(2026, 8, 15, 15),
     )
-    return TestClient(create_app(demo))
+    app = create_app(demo)
+    app.state.demo = demo  # test-only hook so assertions can inspect demo.corrupted directly
+    return TestClient(app)
 
 
 def test_index_renders(client):
@@ -96,6 +98,18 @@ def test_corrupt_makes_the_agent_hedge_and_refuse_to_reserve(client):
         "quantity": 1, "customer_ref": "+919000000042"}).json()
     assert refused["ok"] is False
     assert "health" in refused["reason"]
+
+
+def test_corrupt_on_an_unknown_sku_is_refused_not_500(client):
+    response = client.post("/corrupt", json={"sku_id": "SKU_999"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert "SKU_999" in body["reason"]
+    # The part that matters: a refused corrupt must not leave the bogus key
+    # sitting in `demo.corrupted`, where `_apply_corruption` would keep
+    # reapplying it on every reproject, forever.
+    assert client.app.state.demo.corrupted == set()
 
 
 def test_rebuild_from_log_reproduces_identical_state(client):

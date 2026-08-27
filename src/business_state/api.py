@@ -341,6 +341,12 @@ def create_app(demo: Demo) -> FastAPI:
     @app.post("/corrupt")
     def corrupt_line(body: CorruptBody):
         key = line_key(body.sku_id, body.variant_key)
+        if key not in demo.state.evidence:
+            # Unknown line: refuse before touching `demo.corrupted`. Adding
+            # the key first and failing afterwards would leave it stuck
+            # there — reapplied by `_apply_corruption` on every reproject,
+            # forever, with no way to toggle it back off.
+            return {"ok": False, "reason": f"unknown line: {key}"}
         if key in demo.corrupted:
             demo.corrupted.discard(key)
         else:

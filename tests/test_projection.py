@@ -273,6 +273,30 @@ def test_on_hand_never_goes_negative_from_repeated_payments_on_one_order():
     assert state.orphan_payments == 3
 
 
+def test_payment_for_more_than_on_hand_is_refused_not_oversold():
+    """qty=9 against 5 on hand: applying the decrement anyway would drive
+    on_hand to -4, the exact oversell this projection exists to prevent.
+    Refuse rather than guess at a partial fulfilment — leave the order
+    unpaid, on_hand untouched, and count it as a payment we could not
+    apply."""
+    order = _order(1, Provenance.SELLER, qty=9)
+    payment = _payment(2)
+    state = project([order, payment], CATALOGUE)
+    assert state.lines[KEY].on_hand == 5
+    assert state.lines[KEY].on_hand >= 0
+    assert next(iter(state.orders.values())).paid is False
+    assert state.orphan_payments == 1
+
+
+def test_payment_within_stock_still_decrements_exactly_once():
+    order = _order(1, Provenance.SELLER, qty=3)
+    payment = _payment(2)
+    state = project([order, payment], CATALOGUE)
+    assert state.lines[KEY].on_hand == 2
+    assert next(iter(state.orders.values())).paid is True
+    assert state.orphan_payments == 0
+
+
 def test_cancelling_an_unpaid_order_restores_availability():
     order = _order(1, Provenance.SELLER)
     cancel = _event(2, EventType.ORDER_CANCELLED,
