@@ -13,7 +13,7 @@ they're stated here first:
 - **The live extraction path has never been executed.** No `ANTHROPIC_API_KEY`
   was available in this environment. `uv run bs extract` fails immediately
   with `RuntimeError: ANTHROPIC_API_KEY is not set.` The entire test suite
-  (150 tests) passes against a `FakeExtractor`
+  (159 tests) passes against a `FakeExtractor`
   (`src/business_state/extract/fake.py`), never the real model. That means
   the claim "the schema survives real model output" is **untested** — what's
   verified is that the schema rejects bad input *in principle* (property
@@ -35,7 +35,7 @@ enforcing code, listed below.
 ```bash
 uv sync --extra dev
 cp .env.example .env      # add your ANTHROPIC_API_KEY — only needed for extract/serve --events
-uv run pytest             # the whole suite: 150 passed
+uv run pytest             # the whole suite: 159 passed
 uv run bs generate --seed 7 --slice 30
 uv run bs trace           # the exit criteria, executable, offline
 uv run bs serve           # demo UI at http://127.0.0.1:8000, ground-truth replay by default
@@ -87,7 +87,7 @@ extractor gets messages right.
 
 ## What this demonstrates
 
-Checked against the code and against `uv run pytest` (150 passed) and
+Checked against the code and against `uv run pytest` (159 passed) and
 `uv run bs trace` (3/3 traces passed) on this branch:
 
 - **The pipeline runs end to end, offline.** `bs generate` → `bs trace`
@@ -96,8 +96,19 @@ Checked against the code and against `uv run pytest` (150 passed) and
   writes 846 messages, 42 true events, 5.0% state-bearing.
 - **State is derived, not accumulated.** `projection.py` is a pure reduce
   over an append-only log; nothing is ever patched beside it. Trace 1's
-  "rebuild from log" step replays 9 events from zero and asserts the
-  resulting state is byte-identical to the live one — and it passed.
+  "rebuild from log" step snapshots the live state to JSON, then calls
+  `project()` again over the full log (9 events on this run) — the same
+  call `/rebuild` in `api.py` makes — and asserts the fresh result is
+  byte-identical to the snapshot taken before it. It passed. This proves
+  `project()` is deterministic and idempotent against a real prior state,
+  not that the projection is correct in some independent sense: since
+  `project()` fully recomputes state from the log on every call already,
+  a bug shared by the "live" state and the rebuild would pass this check
+  too. (An earlier version of this step compared `reproject()`'s return
+  value against `demo.state` after the same call had already mutated it —
+  the same object compared to itself, which could not fail regardless of
+  what reprojection produced. The snapshot is now taken before
+  reprojecting.)
 - **The read path is a lookup, not a model call.** `answer_availability`
   reads the projected dict directly. Trace 1 measured this at **126
   microseconds** on this run, asserted under 50ms — the number on screen is
@@ -111,9 +122,18 @@ Checked against the code and against `uv run pytest` (150 passed) and
   `status is CONFIRMED` events are applied, and customer-provenance events
   are counted as skipped proposals regardless of what a caller claims their
   status is. Six hand-written adversarial messages live in
-  `src/business_state/adversarial.py` and are injected into every generated
+  `src/business_state/adversarial.py` and are appended to every generated
   corpus (confirmed: `fixtures/fixture.json` from the seed-7 run above
-  contains exactly 6). The committed 12-message checkpoint fixture used by
+  contains exactly 6). "Appended," not "injected": all six sit in one
+  dedicated thread (`t_adv`), as a block at the end of the message window,
+  with message ids offset into their own range and an `adversarial: true`
+  flag set on the data (see `adversarial.py`). This set is quarantined, not
+  distributed — it tests the trust boundary in isolation, not whether the
+  boundary holds when an attack is mixed into ordinary traffic. Real
+  injection attempts sit mid-thread, after ordinary turns have built context
+  the extractor is reading — that placement is not attempted here, and it is
+  also where catching an attack is hard. The committed 12-message checkpoint
+  fixture used by
   `bs trace`'s default arguments carries 2 of those 6; running `bs trace`
   against it shows those 2 adversarial messages producing 0 confirmed
   events — nothing moved. Note that `bs trace` runs in ground-truth replay
@@ -166,6 +186,37 @@ The noise rates in `src/business_state/noise_patterns.py` (`PATTERN_RATES` —
 typo rate, voice-note run-ons, missing referents, and so on) were **chosen,
 not measured**. That file is the one to edit when calibrating the generator
 against real threads.
+
+The generator also repeats exact message text far more than a real inbox
+would, because the seller-reply and distractor pools (`distractors.py`) are
+drawn from small fixed lists with replacement. Measured on the seed-7 corpus
+above: 846 messages contain only 292 unique message strings, and the two
+most common lines — `"ji shukriya"` and `"2-3 din me pahuch jayega"` — appear
+verbatim 25 and 23 times respectively, spread across more than a dozen
+different customer threads apiece. Real sellers do not type the same
+sentence, character for character, dozens of times across unrelated
+conversations; a real corpus would show far more lexical variety per
+occurrence count. This is a property of the fixture pools, not of the
+extraction or projection code, and the generator is unchanged here — it is
+listed as a caveat on the data, the same as the noise rates above.
+
+`system` provenance currently means two different things in this prototype,
+and V0 does not resolve which one it should be. The spec
+(`docs/superpowers/specs/2026-08-20-business-state-v0-design.md`) defines it
+as the platform's own observation — a payment webhook, a reservation
+expiry — something the
+platform itself measured, not something a chat participant typed. But the
+fixture generator (`distractors.py`'s `COURIER_NOTIFICATIONS` block) also
+tags courier-notification *text* with `system` provenance, and that text is
+ordinary chat content that arrives through the same inbox as everything
+else — trivially forgeable by anyone who can send a message into the
+thread. `status_for` (`schema.py`) maps any non-customer provenance,
+`system` included, straight to `CONFIRMED`. So the schema-level trust
+boundary that holds customer claims to `PROPOSAL` says nothing about whether
+a given `system`-provenance event was actually observed by the platform or
+just typed to look like it was. This is a real, unresolved V1 question —
+how a `system` event gets authenticated before it is allowed to confirm
+state — not a defect this prototype has quietly worked around.
 
 ## Architecture
 
