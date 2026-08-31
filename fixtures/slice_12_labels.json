@@ -1,0 +1,40 @@
+{
+  "seed": 0,
+  "events": [
+    {
+      "event_id": "evt_0001",
+      "type": "stock_observed",
+      "payload": {"kind": "stock_observed", "sku_ref": "black cotton kurti", "variant": {"colour": "black", "size": "M"}, "quantity": 5},
+      "sku_id": "SKU_014",
+      "source_message_ids": ["msg_0001"]
+    },
+    {
+      "event_id": "evt_0002",
+      "type": "order_placed",
+      "payload": {"kind": "order_placed", "sku_ref": "black kurti", "variant": {"colour": "black", "size": "M"}, "quantity": 1, "unit_price": null, "currency": "INR", "customer_ref": "+919000000042", "order_ref": null},
+      "sku_id": "SKU_014",
+      "source_message_ids": ["msg_0003"]
+    },
+    {
+      "event_id": "evt_0003",
+      "type": "price_quoted",
+      "payload": {"kind": "price_quoted", "sku_ref": "black kurti", "variant": {"colour": "black", "size": "M"}, "unit_price": 1850, "currency": "INR", "customer_ref": "+919000000042"},
+      "sku_id": "SKU_014",
+      "source_message_ids": ["msg_0004"]
+    },
+    {
+      "event_id": "evt_0004",
+      "type": "payment_received",
+      "payload": {"kind": "payment_received", "order_ref": null, "amount": 1850, "currency": "INR", "method": "upi", "customer_ref": "+919000000042"},
+      "sku_id": null,
+      "source_message_ids": ["msg_0006"]
+    },
+    {
+      "event_id": "evt_0005",
+      "type": "stock_received",
+      "payload": {"kind": "stock_received", "sku_ref": "black cotton kurti", "variant": {"colour": "black", "size": null}, "quantity": 20, "unit_cost": 720, "supplier_ref": null},
+      "sku_id": "SKU_014",
+      "source_message_ids": ["msg_0009"]
+    }
+  ]
+}
